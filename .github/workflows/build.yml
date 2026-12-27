@@ -1,0 +1,42 @@
+name: Build OpenWrt APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare feed directory
+        run: |
+          mkdir -p .build/feed/luci-app-openvpn-plus
+          cp -r Makefile root po LICENSE README.md .build/feed/luci-app-openvpn-plus/
+
+      - name: Build package with OpenWrt SDK
+        uses: openwrt/gh-action-sdk@main
+        env:
+          ARCH: aarch64_generic-openwrt-25.12
+          FEED_DIR: ${{ github.workspace }}/.build/feed
+          FEEDNAME: custom
+          PACKAGES: luci-app-openvpn-plus
+          NO_REFRESH_CHECK: true
+          NO_SHFMT_CHECK: true
+          BUILD_LOG: true
+
+      - name: Collect built APK
+        run: |
+          mkdir -p dist
+          find bin/packages/ -type f -name "luci-app-openvpn-plus*.apk" -exec cp {} dist/ \;
+          ls -la dist/
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: luci-app-openvpn-plus-apk
+          path: dist/*.apk

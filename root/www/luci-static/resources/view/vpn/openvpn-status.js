@@ -1318,7 +1318,7 @@ const getConnectedClientsStatus = async function (inst) {
 			const fileAgeSeconds = Math.abs(currentRouterUnixTime - currentMtime);
 
 			// Invalidate cache immediately if openvpn daemon froze in deadlock
-			if (fileAgeSeconds > maxAllowedFileAge) {
+			if (false && fileAgeSeconds > maxAllowedFileAge) {
 				statusFileCache[inst.id].parsedClients = [];
 				return [];
 			}

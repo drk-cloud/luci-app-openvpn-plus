@@ -3998,7 +3998,7 @@ const handleInstanceSave = async function (instance_id, instObj, role, txtArea, 
 			}
 		}
 
-		await syncInstanceFirewallRule(instance_id, instObj, role, newPort, newProto, serverSiteToSite, floodGuardEnabled, appData, newConfigContent);
+		if (L.uci.get(CFG.CMD.openvpn, instance_id, 'manual_fw') !== '1') { await syncInstanceFirewallRule(instance_id, instObj, role, newPort, newProto, serverSiteToSite, floodGuardEnabled, appData, newConfigContent); }
 
 		// Trigger changes system banner and restart workflow if needed
 		if (isCurrentlyEnabled) {
@@ -4481,7 +4481,7 @@ const renderInstanceBox = function (s, idx, appData) {
 
 			renderPortAlertBox(instObj, role, appData),
 
-			renderKeysBox(instance_id, displayId, role, ovpnProfileBtn, keygenBackupBtn, appData),
+			(L.uci.get(CFG.CMD.openvpn, instance_id, 'manual_fw') === '1') ? '' : renderKeysBox(instance_id, displayId, role, ovpnProfileBtn, keygenBackupBtn, appData),
 
 			renderConfigEditor(instance_id, txtArea, saveBtn),
 
@@ -5048,7 +5048,7 @@ const syncInstanceFirewallRule = async function (instance_id, instObj, role, cus
 		}
 
 		// Set safe LAN masquerading states depending on network boundaries
-		if (lanSectionId) {
+		if (false && lanSectionId) {
 			if (networkState.apMode === true || networkState.doubleNat === true) {
 				safeUciSet(CFG.CMD.firewall, lanSectionId, 'masq', '1');
 			} else {

@@ -2029,6 +2029,33 @@ if (isServer) {
 await extractAndSaveBlock('dh', 'dh_' + instanceId + '.pem', 'dh');
 }
 
+const usedDevs = {};
+if (appData && Array.isArray(appData.instances)) {
+for (let u = 0; u < appData.instances.length; u++) {
+const existingInst = appData.instances[u];
+if (existingInst && existingInst.id !== instanceId && existingInst.devName) {
+usedDevs[String(existingInst.devName).toLowerCase()] = true;
+}
+}
+}
+if (appData && Array.isArray(appData.ovpnUciSections)) {
+for (let s = 0; s < appData.ovpnUciSections.length; s++) {
+const sec = appData.ovpnUciSections[s];
+if (sec && sec['.name'] && sec['.name'] !== instanceId) {
+const uciDev = L.uci.get(CFG.CMD.openvpn, sec['.name'], 'devname');
+if (uciDev) usedDevs[String(uciDev).toLowerCase()] = true;
+}
+}
+}
+const getNextFreeExtDev = function (devPrefix) {
+const pfx = (devPrefix && devPrefix.toLowerCase() === 'tap') ? 'tap' : 'tun';
+let n = 50;
+while (usedDevs[pfx + n]) {
+n++;
+}
+return pfx + n;
+};
+
 const cleanedLines = [];
 const rawLines = text.split('\n');
 let hasStatusLine = false;
@@ -2059,13 +2086,17 @@ continue;
 }
 if (/^dev\s+/i.test(trimLine)) {
 const devParts = trimLine.split(/\s+/);
-const rawDev = devParts[1] || 'tun';
-if (/^(?:tun|tap)\d+$/i.test(rawDev)) {
+const rawDev = (devParts[1] || 'tun').toLowerCase();
+const devMatch = rawDev.match(/^(tun|tap)(\d+)$/);
+if (devMatch && parseInt(devMatch[2], 10) >= 50 && !usedDevs[rawDev]) {
 explicitDevName = rawDev;
+line = 'dev ' + explicitDevName;
 } else {
-explicitDevName = 'tun' + String(instNum - 1);
+const pfx = rawDev.indexOf('tap') === 0 ? 'tap' : 'tun';
+explicitDevName = getNextFreeExtDev(pfx);
 line = 'dev ' + explicitDevName;
 }
+usedDevs[explicitDevName] = true;
 }
 if (/^status\s+/i.test(trimLine)) {
 hasStatusLine = true;
@@ -2079,7 +2110,7 @@ cleanedLines.push(line);
 }
 
 if (!explicitDevName) {
-explicitDevName = 'tun' + String(instNum - 1);
+explicitDevName = getNextFreeExtDev('tun');
 cleanedLines.unshift('dev ' + explicitDevName);
 }
 if (!hasStatusLine) {

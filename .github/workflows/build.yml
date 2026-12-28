@@ -11,12 +11,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Prepare feed directory
         run: |
           mkdir -p .build/feed/luci-app-openvpn-plus
           cp -r Makefile root po LICENSE README.md .build/feed/luci-app-openvpn-plus/
+          sed -i "s/^PKG_RELEASE:=.*/PKG_RELEASE:=${{ github.run_number }}/" .build/feed/luci-app-openvpn-plus/Makefile
+          sed -i "s/__FORK_VERSION__/1.1.0-r${{ github.run_number }}/g" .build/feed/luci-app-openvpn-plus/root/www/luci-static/resources/view/vpn/openvpn.js
 
       - name: Build package with OpenWrt SDK
         uses: openwrt/gh-action-sdk@main
@@ -36,7 +38,7 @@ jobs:
           ls -la dist/
 
       - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: luci-app-openvpn-plus-apk
           path: dist/*.apk
+          archive: false

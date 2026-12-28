@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2008-2026 The OpenWrt Project
  * Copyright (C) 2026 Manfred Jaider <info@masmbit.com>
  *
@@ -288,6 +288,9 @@ const WIZARD_PARAMS_TEMPLATE = Object.freeze({
 	ddnsUrl: '',								// Generated secure HTTP GET request string dispatched for provider synchronization
 	importedRawOvpn: '',						// Temporary payload staging buffer holding raw client file profile contents
 	isServerBackup: false,
+	externalMode: false,
+	fwMode: 's2s',
+	devName: ''
 });
 
 
@@ -1041,7 +1044,7 @@ const showMessage = function (text, type, box) {
 
 	// Switch color tokens based on the strict frozen MESSAGE_TYPE
 	if (type === MESSAGE_TYPE.ERROR) {
-		activeColor = 'var(--success-color-high, #00ac59)';
+		activeColor = 'var(--error-color-high, #f62b12)';
 	} else if (type === MESSAGE_TYPE.OK) {
 		activeColor = 'var(--success-color-high, #00ac59)';
 	} else if (type === MESSAGE_TYPE.WARNING) {
@@ -1106,37 +1109,46 @@ const importClientInstance = async function (elements, wizardData, nextBtn, prev
 	}
 
 	try {
-		const extractedParams = await wizardData.importOvpnClientProfileCallback(activeSubParams.importedRawOvpn, targetInstanceId, wizardData.appData);
+const importOptions = {
+externalMode: Boolean(activeSubParams.externalMode),
+fwMode: activeSubParams.fwMode || 's2s',
+isServerDetected: (activeSubParams.role === OPENVPN.ROLE.SERVER)
+};
+const extractedParams = await wizardData.importOvpnClientProfileCallback(activeSubParams.importedRawOvpn, targetInstanceId, wizardData.appData, importOptions);
 
-		// Path A: Update security keys only
-		if (extractedParams.isCryptoUpdateOnly === true) {
-			L.ui.hideModal();
-			await new Promise(window.requestAnimationFrame);
-			await new Promise(window.requestAnimationFrame);
+// Path A: Update security keys only
+if (extractedParams.isCryptoUpdateOnly === true) {
+L.ui.hideModal();
+await new Promise(window.requestAnimationFrame);
+await new Promise(window.requestAnimationFrame);
 
-			L.ui.addNotification(null, E('p', {}, TXT.MSG.keys_updated_successfully), 'ok');
+L.ui.addNotification(null, E('p', {}, TXT.MSG.keys_updated_successfully), 'ok');
 
-			if (typeof wizardData.uciSaveApplyRestartCallback === 'function') {
-				wizardData.uciSaveApplyRestartCallback(targetInstanceId);
-			}
-			return;
-		}
+if (typeof wizardData.uciSaveApplyRestartCallback === 'function') {
+wizardData.uciSaveApplyRestartCallback(targetInstanceId);
+}
+return;
+}
 
-		// Path B: Full setup for a brand new profile installation
-		const wizardParams = Object.assign({}, WIZARD_PARAMS_TEMPLATE, {
-			clients: [],
-			role: extractedParams.isServerBackup ? OPENVPN.ROLE.SERVER : OPENVPN.ROLE.CLIENT,
-			port: extractedParams.port,
-			proto: extractedParams.proto,
-			displayName: extractedParams.cname || cleanCustomName || TXT.INFO.imported_clients,
-			strategy: OPENVPN.STRATEGY.STANDARD,
-			remoteServer: extractedParams.remoteServer,
-			remoteServerLan: extractedParams.remoteServerLan,
-			isApMode: false,
-			ddnsOrPublicIp: '',
-			importedRawOvpn: activeSubParams.importedRawOvpn || '',
-			isServerBackup: extractedParams.isServerBackup
-		});
+// Path B: Full setup for a brand new profile installation
+const isImportedServer = Boolean(extractedParams.isServerBackup || importOptions.isServerDetected);
+const wizardParams = Object.assign({}, WIZARD_PARAMS_TEMPLATE, {
+clients: [],
+role: isImportedServer ? OPENVPN.ROLE.SERVER : OPENVPN.ROLE.CLIENT,
+port: extractedParams.port,
+proto: extractedParams.proto,
+displayName: extractedParams.cname || cleanCustomName || TXT.INFO.imported_clients,
+strategy: OPENVPN.STRATEGY.STANDARD,
+remoteServer: extractedParams.remoteServer,
+remoteServerLan: extractedParams.remoteServerLan,
+isApMode: false,
+ddnsOrPublicIp: '',
+importedRawOvpn: activeSubParams.importedRawOvpn || '',
+isServerBackup: isImportedServer,
+externalMode: Boolean(activeSubParams.externalMode || extractedParams.externalMode),
+fwMode: activeSubParams.fwMode || 's2s',
+devName: extractedParams.devName || ''
+});
 
 		if (typeof wizardData.addNewInstanceCallback === 'function') {
 			L.ui.hideModal();
@@ -1513,200 +1525,237 @@ const renderOptionSiteServer = function (portForwardingAlert, wizardData) {
  * OPTION 3: OpenVPN Client LAN-to-LAN (Branch Office) - Supports full .ovpn and naked multi-key .crt rotation.
  */
 const renderOptionSiteClient = function (buttons, messageBox) {
-	// 1. The structural raw file input (hidden from the user)
-	const fileInput = E('input', {
-		'type': 'file',
-		'accept': '.ovpn,.crt',
-		'style': 'display: none;'
-	});
+// 1. The structural raw file input (hidden from the user)
+const fileInput = E('input', {
+'type': 'file',
+'accept': '.ovpn,.conf,.crt',
+'style': 'display: none;'
+});
 
-	// 2. The new styled LuCI/Bootstrap replacement button containing the icon
-	const customUploadBtn = E('button', {
-		'class': 'cbi-button cbi-button-neutral',
-		'style': 'margin-right: 10px; font-weight: bold; min-width: 140px;',
-		'click': function (clickEv) {
-			clickEv.preventDefault();
-			// Forwards the click into the hidden file input layer safely
-			fileInput.click();
-		}
-	}, [ICON.IMPORT + TXT.BTN.choose_file]);
+// 2. The new styled LuCI/Bootstrap replacement button containing the icon
+const customUploadBtn = E('button', {
+'class': 'cbi-button cbi-button-neutral',
+'style': 'margin-right: 10px; font-weight: bold; min-width: 140px;',
+'click': function (clickEv) {
+clickEv.preventDefault();
+fileInput.click();
+}
+}, [ICON.IMPORT + TXT.BTN.choose_file]);
 
-	// 3. Dynamic label element showing the selected filename text line
-	const fileNameLabel = E('span', {
-		'style': 'font-style: italic; font-size: 13px; color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff);'
-	}, TXT.MSG.no_file_choosen);
+// 3. Dynamic label element showing the selected filename text line
+const fileNameLabel = E('span', {
+'style': 'font-style: italic; font-size: 13px; color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff);'
+}, TXT.MSG.no_file_choosen);
 
-	// 4. Flexbox wrapper aligning our custom button and the filename label perfectly
-	const uploadWrapperField = E('div', {
-		'style': 'display: inline-flex; align-items: center; width: 100%;'
-	}, [
-		fileInput,
-		customUploadBtn,
-		fileNameLabel
-	]);
+// 4. Flexbox wrapper aligning our custom button and the filename label perfectly
+const uploadWrapperField = E('div', {
+'style': 'display: inline-flex; align-items: center; width: 100%;'
+}, [
+fileInput,
+customUploadBtn,
+fileNameLabel
+]);
 
-	if (buttons && buttons.next) {
-		buttons.next.disabled = true;
-	}
+if (buttons && buttons.next) {
+buttons.next.disabled = true;
+}
 
-	let uploadedFileContentStr = '';
+let uploadedFileContentStr = '';
+let detectedIsServer = false;
 
-	// When the user selects a file (triggered after selecting via the custom button)
-	fileInput.addEventListener('change', function (ev) {
-		fileInput.classList.remove('cbi-input-invalid');
-		// Clear custom button error track
-		customUploadBtn.classList.remove('cbi-input-invalid');
+const externalCheckbox = E('input', {
+'type': 'checkbox',
+'id': 'ovpn_external_preserve_cb',
+'style': 'width:16px; height:16px; margin:0 8px 0 0; cursor:pointer;'
+});
+const fwModeSelect = E('select', { 'class': 'cbi-input-select', 'style': 'width:100%; max-width:380px;' }, [
+E('option', { 'value': 's2s' }, _('Auto Firewall (Site-to-Site, no NAT)')),
+E('option', { 'value': 'nat' }, _('Auto Firewall + Masquerade (VPN Gateway / Internet)')),
+E('option', { 'value': 'manual' }, _('Manual Firewall (keep existing zones, manual_fw=1)'))
+]);
+const customOptionsBox = E('div', { 'style': 'display:none; margin-top:10px; padding-top:10px; border-top:1px dashed var(--border-color-medium, #cbd5e1);' }, [
+E('label', { 'for': 'ovpn_external_preserve_cb', 'style': 'display:inline-flex; align-items:center; cursor:pointer; font-weight:bold; margin-bottom:10px;' }, [
+externalCheckbox,
+E('span', {}, _('Preserve original config directives (External / Custom .ovpn)'))
+]),
+E('div', { 'style': 'display:flex; align-items:center; gap:10px; flex-wrap:wrap;' }, [
+E('span', { 'style': 'font-size:12px; font-weight:bold;' }, _('Firewall Mode:')),
+fwModeSelect
+])
+]);
 
-		if (buttons && buttons.next) {
-			buttons.next.disabled = true;
-		}
+fileInput.addEventListener('change', function (ev) {
+fileInput.classList.remove('cbi-input-invalid');
+customUploadBtn.classList.remove('cbi-input-invalid');
 
-		const files = ev.target.files;
-		if (!files || files.length === 0) {
-			fileNameLabel.textContent = TXT.MSG.no_file_choosen;
-			if (messageBox) hideMessage(messageBox);
-			uploadedFileContentStr = '';
-			return;
-		}
+if (buttons && buttons.next) {
+buttons.next.disabled = true;
+}
 
-		// Update the custom label text dynamically with the real filename
-		fileNameLabel.textContent = files[0].name;
+const files = ev.target.files;
+if (!files || files.length === 0) {
+fileNameLabel.textContent = TXT.MSG.no_file_choosen;
+if (messageBox) hideMessage(messageBox);
+customOptionsBox.style.display = 'none';
+uploadedFileContentStr = '';
+detectedIsServer = false;
+return;
+}
 
-		const fileNameString = String(files[0].name || '').toLowerCase();
-		const isCrtExtension = fileNameString.endsWith('.crt');
+fileNameLabel.textContent = files[0].name;
 
-		const reader = new FileReader();
-		reader.onload = function (e) {
-			const text = sanitizeInputText(e.target.result);
+const fileNameString = String(files[0].name || '').toLowerCase();
+const isCrtExtension = fileNameString.endsWith('.crt');
 
-			if (!text) {
-				fileInput.classList.add('cbi-input-invalid');
-				// Mark custom button red on failure
-				customUploadBtn.classList.add('cbi-input-invalid');
-				fileInput.value = '';
-				fileNameLabel.textContent = TXT.MSG.no_file_choosen;
-				if (messageBox) hideMessage(messageBox);
-				uploadedFileContentStr = '';
-				return;
-			}
+const reader = new FileReader();
+reader.onload = function (e) {
+const text = sanitizeInputText(e.target.result);
 
-			const remoteServerMatch = text.match(/^remote\s+(\S+)\s+(\d+)/m);
-			const protoMatch = text.match(/^proto\s+(\S+)/m);
-			const hasCaTag = (text.indexOf('<ca>') !== -1);
-			const isServerBackupFile = /^server\s+/m.test(text) || /^server-ipv6\s+/m.test(text);
+if (!text) {
+fileInput.classList.add('cbi-input-invalid');
+customUploadBtn.classList.add('cbi-input-invalid');
+fileInput.value = '';
+fileNameLabel.textContent = TXT.MSG.no_file_choosen;
+if (messageBox) hideMessage(messageBox);
+customOptionsBox.style.display = 'none';
+uploadedFileContentStr = '';
+detectedIsServer = false;
+return;
+}
 
-			if (remoteServerMatch) {
-				// PATH A: Valid full client configuration profile (.ovpn)
-				uploadedFileContentStr = text;
+const remoteServerMatch = text.match(/^remote\s+(\S+)\s+(\d+)(?:\s+(\S+))?/m);
+const protoMatch = text.match(/^proto\s+(\S+)/m);
+const hasCaTag = (text.indexOf('<ca>') !== -1);
+const isServerProfile = /^server\s+/m.test(text) || /^server-ipv6\s+/m.test(text) || /^mode\s+server\b/m.test(text) || /^tls-server\b/m.test(text);
+const isPlusNative = (text.indexOf('# Modern OpenVPN Client Configuration Instance') !== -1) ||
+(text.indexOf('# Modern OpenVPN Server Configuration Instance') !== -1) ||
+/^setenv\s+client-cname\s+/m.test(text);
 
-				const successContent = E('div', {}, [
-					E('strong', {}, ICON.SUCCESS + ' ' + TXT.INFO.openvpn_profile_valid),
-					E('br'),
-					E('span', {}, ICON.ARROW + ' ' + TXT.INFO.client_profile_detected),
-					E('br'),
-					E('span', {}, [
-						ICON.ARROW + ' ' + TXT.INFO.server_address + ': ',
-						E('code', { 'style': 'font-weight:bold; color:var(--primary-color-high, #1976d2);' },
-							remoteServerMatch[1] + ':' + remoteServerMatch[2] + ' (' + (protoMatch ? protoMatch[1] : OPENVPN.PROTO.udp) + ')'
-						)
-					])
-				]);
+if (remoteServerMatch) {
+uploadedFileContentStr = text;
+detectedIsServer = false;
+externalCheckbox.checked = !isPlusNative;
+fwModeSelect.value = 's2s';
+customOptionsBox.style.display = 'block';
 
-				showMessage(successContent, MESSAGE_TYPE.OK, messageBox);
+const detectedProto = protoMatch ? protoMatch[1] : (remoteServerMatch[3] ? remoteServerMatch[3] : OPENVPN.PROTO.udp);
+const successContent = E('div', {}, [
+E('strong', {}, ICON.SUCCESS + ' ' + TXT.INFO.openvpn_profile_valid),
+E('br'),
+E('span', {}, ICON.ARROW + ' ' + TXT.INFO.client_profile_detected + (isPlusNative ? '' : ' (External / Custom)')),
+E('br'),
+E('span', {}, [
+ICON.ARROW + ' ' + TXT.INFO.server_address + ': ',
+E('code', { 'style': 'font-weight:bold; color:var(--primary-color-high, #1976d2);' },
+remoteServerMatch[1] + ':' + remoteServerMatch[2] + ' (' + detectedProto + ')'
+)
+])
+]);
 
-				if (buttons && buttons.next) {
-					buttons.next.disabled = false;
-				}
-			}
-			else if (isServerBackupFile === true) {
-				// PATH B: Valid full server configuration profile (.ovpn)
-				uploadedFileContentStr = text;
+showMessage(successContent, MESSAGE_TYPE.OK, messageBox);
 
-				const successContent = E('div', {}, [
-					E('strong', {}, ICON.SUCCESS + ' ' + TXT.INFO.openvpn_profile_valid),
-					E('br'),
-					E('span', {}, ICON.ARROW + ' ' + TXT.INFO.server_profile_detected),
-				]);
+if (buttons && buttons.next) {
+buttons.next.disabled = false;
+}
+}
+else if (isServerProfile === true) {
+uploadedFileContentStr = text;
+detectedIsServer = true;
+externalCheckbox.checked = !isPlusNative;
+fwModeSelect.value = 's2s';
+customOptionsBox.style.display = 'block';
 
-				showMessage(successContent, MESSAGE_TYPE.OK, messageBox);
+const portMatch = text.match(/^(?:port|lport)\s+(\d+)/m);
+const serverProto = protoMatch ? protoMatch[1] : OPENVPN.PROTO.udp;
+const successContent = E('div', {}, [
+E('strong', {}, ICON.SUCCESS + ' ' + TXT.INFO.openvpn_profile_valid),
+E('br'),
+E('span', {}, ICON.ARROW + ' ' + TXT.INFO.server_profile_detected + (isPlusNative ? '' : ' (External / Custom)')),
+portMatch ? E('div', {}, ICON.ARROW + ' ' + TXT.INFO.internal_port + ': ' + portMatch[1] + ' (' + serverProto + ')') : ''
+]);
 
-				if (buttons && buttons.next) {
-					buttons.next.disabled = false;
-				}
-			}
-			else if (isCrtExtension === true || (hasCaTag === true && !remoteServerMatch)) {
-				// PATH C: Valid cryptographic multi-key bundle (.crt)
-				uploadedFileContentStr = text;
+showMessage(successContent, MESSAGE_TYPE.OK, messageBox);
 
-				const warningContent = E('div', {}, [
-					E('strong', {}, ICON.WARNING + ' ' + TXT.WARNING.openvpn_key_detected),
-					E('br'),
-					E('span', { 'style': 'color:var(--success-color-high, #00ac59); font-weight:bold;' }, ICON.ARROW + ' ' + TXT.INFO.key_update_active),
-					E('br'),
-					E('span', {}, TXT.MSG.only_vpn_client_keys),
-					E('br'),
-					E('span', { 'style': 'color:var(--success-color-high, #00ac59); font-weight:bold;' }, TXT.WARNING.upload_wrong_keys)
-				]);
+if (buttons && buttons.next) {
+buttons.next.disabled = false;
+}
+}
+else if (isCrtExtension === true || (hasCaTag === true && !remoteServerMatch)) {
+uploadedFileContentStr = text;
+detectedIsServer = false;
+externalCheckbox.checked = false;
+customOptionsBox.style.display = 'none';
 
+const warningContent = E('div', {}, [
+E('strong', {}, ICON.WARNING + ' ' + TXT.WARNING.openvpn_key_detected),
+E('br'),
+E('span', { 'style': 'color:var(--success-color-high, #00ac59); font-weight:bold;' }, ICON.ARROW + ' ' + TXT.INFO.key_update_active),
+E('br'),
+E('span', {}, TXT.MSG.only_vpn_client_keys),
+E('br'),
+E('span', { 'style': 'color:var(--success-color-high, #00ac59); font-weight:bold;' }, TXT.WARNING.upload_wrong_keys)
+]);
 
-				showMessage(warningContent, MESSAGE_TYPE.WARNING, messageBox);
+showMessage(warningContent, MESSAGE_TYPE.WARNING, messageBox);
 
-				if (buttons && buttons.next) {
-					buttons.next.disabled = false;
-				}
-			}
-			else {
-				// PATH D: File is corrupted or missing vital fields
-				fileInput.classList.add('cbi-input-invalid');
-				customUploadBtn.classList.add('cbi-input-invalid');
-				fileInput.value = '';
-				fileNameLabel.textContent = TXT.MSG.no_file_choosen;
-				// Build a clean, styled DOM element block for the dynamic error container
-				const corruptedFileError = E('div', {}, [
-					E('strong', {}, ICON.ERROR + ' ' + TXT.ERROR.file_corrupted),
-					E('p', { 'style': 'margin-top:4px;' }, TXT.MSG.please_check_profe_file)
-				]);
-				showMessage(corruptedFileError, MESSAGE_TYPE.ERROR, messageBox);
-				uploadedFileContentStr = '';
-			}
-		};
-		reader.readAsText(files[0]);
-	});
+if (buttons && buttons.next) {
+buttons.next.disabled = false;
+}
+}
+else {
+fileInput.classList.add('cbi-input-invalid');
+customUploadBtn.classList.add('cbi-input-invalid');
+fileInput.value = '';
+fileNameLabel.textContent = TXT.MSG.no_file_choosen;
+customOptionsBox.style.display = 'none';
+const corruptedFileError = E('div', {}, [
+E('strong', {}, ICON.ERROR + ' ' + TXT.ERROR.file_corrupted),
+E('p', { 'style': 'margin-top:4px;' }, TXT.MSG.please_check_profe_file)
+]);
+showMessage(corruptedFileError, MESSAGE_TYPE.ERROR, messageBox);
+uploadedFileContentStr = '';
+detectedIsServer = false;
+}
+};
+reader.readAsText(files[0]);
+});
 
-	// 5. Build the clean HTML row block layout structure
-	const node = E('div', { 'style': 'margin-bottom:15px;' }, [
-		E('div', { 'class': 'cbi-value' }, [
-			// Left side title row label is now clean and clear
-			E('label', { 'class': 'cbi-value-title' }, TXT.INFO.import_profile),
-			E('div', { 'class': 'cbi-value-field' }, [
-				uploadWrapperField,
-				E('div', { 'class': 'cbi-value-description', 'style': 'margin-top:4px; color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff);' }, TXT.MSG.select_ovpn_profile)
-			])
-		])
-	]);
+// 5. Build the clean HTML row block layout structure
+const node = E('div', { 'style': 'margin-bottom:15px;' }, [
+E('div', { 'class': 'cbi-value' }, [
+E('label', { 'class': 'cbi-value-title' }, TXT.INFO.import_profile),
+E('div', { 'class': 'cbi-value-field' }, [
+uploadWrapperField,
+E('div', { 'class': 'cbi-value-description', 'style': 'margin-top:4px; color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff);' }, TXT.MSG.select_ovpn_profile),
+customOptionsBox
+])
+])
+]);
 
-	return {
-		node: node,
-		validate: function (newStep) {
-			fileInput.classList.remove('cbi-input-invalid');
-			customUploadBtn.classList.remove('cbi-input-invalid');
-			if (!uploadedFileContentStr) {
-				if (!newStep) {
-					fileInput.classList.add('cbi-input-invalid');
-					customUploadBtn.classList.add('cbi-input-invalid');
-				}
-				return false;
-			}
-			return true;
-		},
-		getParams: function () {
-			return {
-				role: OPENVPN.ROLE.CLIENT,
-				strategy: OPENVPN.STRATEGY.STANDARD,
-				importedRawOvpn: uploadedFileContentStr
-			};
-		}
-	};
+return {
+node: node,
+validate: function (newStep) {
+fileInput.classList.remove('cbi-input-invalid');
+customUploadBtn.classList.remove('cbi-input-invalid');
+if (!uploadedFileContentStr) {
+if (!newStep) {
+fileInput.classList.add('cbi-input-invalid');
+customUploadBtn.classList.add('cbi-input-invalid');
+}
+return false;
+}
+return true;
+},
+getParams: function () {
+return {
+role: detectedIsServer ? OPENVPN.ROLE.SERVER : OPENVPN.ROLE.CLIENT,
+strategy: OPENVPN.STRATEGY.STANDARD,
+importedRawOvpn: uploadedFileContentStr,
+externalMode: externalCheckbox.checked,
+fwMode: fwModeSelect.value
+};
+}
+};
 };
 
 /**

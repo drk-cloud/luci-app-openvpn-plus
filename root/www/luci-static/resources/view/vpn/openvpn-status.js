@@ -664,7 +664,7 @@ const parsePortFromConfig = function (role, content) {
 		const directive = tokens[0].toLowerCase();
 
 		// Server profile check: look for "port number" syntax
-		if (role === OPENVPN.ROLE.SERVER && directive === 'port') {
+		if (role === OPENVPN.ROLE.SERVER && (directive === 'port' || directive === 'lport')) {
 			const portNum = parseInt(tokens[1], 10);
 			if (!isNaN(portNum) && portNum > 0 && portNum <= 65535) {
 				return portNum;
@@ -687,38 +687,43 @@ const parsePortFromConfig = function (role, content) {
  * Extracts the OpenVPN protocol string (udp/tcp) from the configuration text safely
  */
 const parseProtoFromConfig = function (content) {
-	if (!content) return OPENVPN.PROTO.udp;
+if (!content) return OPENVPN.PROTO.udp;
 
-	let lines
-	if (Array.isArray(content)) {
-		lines = content;
-	} else {
-		lines = content.split('\n');
-	}
+let lines
+if (Array.isArray(content)) {
+lines = content;
+} else {
+lines = content.split('\n');
+}
 
-	for (let i = 0; i < lines.length; i++) {
-		let line = lines[i].trim();
-		if (line.length === 0 || line.charAt(0) === '#' || line.charAt(0) === ';') {
-			continue;
-		}
-		const hashIdx = line.indexOf('#');
-		if (hashIdx !== -1) line = line.substring(0, hashIdx).trim();
-		const semiIdx = line.indexOf(';');
-		if (semiIdx !== -1) line = line.substring(0, semiIdx).trim();
+let remoteProtoFallback = '';
+for (let i = 0; i < lines.length; i++) {
+let line = lines[i].trim();
+if (line.length === 0 || line.charAt(0) === '#' || line.charAt(0) === ';') {
+continue;
+}
+const hashIdx = line.indexOf('#');
+if (hashIdx !== -1) line = line.substring(0, hashIdx).trim();
+const semiIdx = line.indexOf(';');
+if (semiIdx !== -1) line = line.substring(0, semiIdx).trim();
 
-		const tokens = line.split(/\s+/);
-		if (tokens.length < 2) continue;
+const tokens = line.split(/\s+/);
+if (tokens.length < 2) continue;
 
-		// Look for the "proto" directive line
-		if (tokens[0].toLowerCase() === 'proto') {
-			const protoVal = tokens[1].toLowerCase();
-			// Handle standard openvpn proto values (udp, tcp, udp4, tcp4, udp6, tcp6)
-			if (protoVal.indexOf(OPENVPN.PROTO.tcp) !== -1) return OPENVPN.PROTO.tcp;
-			if (protoVal.indexOf(OPENVPN.PROTO.udp) !== -1) return OPENVPN.PROTO.udp;
-			return protoVal;
-		}
-	}
-	return OPENVPN.PROTO.udp; // Default fallback matching standard OpenVPN defaults
+const directive = tokens[0].toLowerCase();
+if (directive === 'proto') {
+const protoVal = tokens[1].toLowerCase();
+if (protoVal.indexOf(OPENVPN.PROTO.tcp) !== -1) return OPENVPN.PROTO.tcp;
+if (protoVal.indexOf(OPENVPN.PROTO.udp) !== -1) return OPENVPN.PROTO.udp;
+return protoVal;
+}
+if (directive === 'remote' && tokens.length >= 4 && !remoteProtoFallback) {
+const rProto = tokens[3].toLowerCase();
+if (rProto.indexOf(OPENVPN.PROTO.tcp) !== -1) remoteProtoFallback = OPENVPN.PROTO.tcp;
+else if (rProto.indexOf(OPENVPN.PROTO.udp) !== -1) remoteProtoFallback = OPENVPN.PROTO.udp;
+}
+}
+return remoteProtoFallback || OPENVPN.PROTO.udp;
 };
 
 /**
@@ -1171,8 +1176,14 @@ const getInstanceConfig = async function (id, instNum, role, path_conf) {
 		// Signals readSingleInstanceStatus to execute early exit template
 		return null;
 	}
-	const lines = confContent.split('\n');
-	const devName = getDevName(id, instNum, false);
+const lines = confContent.split('\n');
+let devName = getDevName(id, instNum, false);
+if (!L.uci.get(CFG.CMD.openvpn, id, 'devname')) {
+const devMatch = confContent.match(/^\s*dev\s+(tun\d+|tap\d+)\b/m);
+if (devMatch && devMatch[1]) {
+devName = devMatch[1];
+}
+}
 
 	const detectedDdnsTarget = parseDdnsFromConfig(confContent);
 	const inst = Object.assign({}, INSTANCE_TEMPLATE, {

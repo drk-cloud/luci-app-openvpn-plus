@@ -25,6 +25,7 @@
 'require network';
 
 const view = L.view;
+const FORK_VERSION = '__FORK_VERSION__';
 
 /*
  * --- TEXT & DEFINITIONS ---
@@ -1669,7 +1670,13 @@ const syncInstanceFiles = async function (newInstanceItem, appData, wizardParams
 	const def_key = isServer ? CFG.FILE.server_def_key : CFG.FILE.client_def_key;
 	const def_tls = isServer ? CFG.FILE.server_def_tls2 : CFG.FILE.client_def_tls2;
 
-	// Push all tasks into an array to fire them simultaneously
+if (wizardParams && wizardParams.externalMode === true) {
+const extConf = await initFile(CFG.FILE.dir_cfg + id + '.conf', null, newInstanceItem, appData, wizardParams);
+newInstanceItem.confContent = extConf || '';
+return [extConf];
+}
+
+// Push all tasks into an array to fire them simultaneously
 	const filePromises = [
 		initFile(CFG.FILE.dir_cfg + id + '.conf', null, newInstanceItem, appData, wizardParams),
 		initFile(CFG.FILE.dir_keys + 'ca_' + id + '.crt', CFG.FILE.dir_keys + CFG.FILE.ca_def_crt, newInstanceItem, appData, wizardParams),
@@ -1985,7 +1992,132 @@ const uciSaveApplyRestart = async function (instance_id) {
 /**
  * Reads a profile file, tests keys with keymeta, and saves them to the router.
  */
-const importOvpnClientProfile = async function (ovpnContent, instanceId, appData) {
+const importExternalOvpnProfile = async function (ovpnContent, instanceId, appData, importOptions) {
+let text = sanitizeInputText(ovpnContent);
+const instNum = appData.statusClass.getInstanceNumber(instanceId);
+
+const remoteMatch = text.match(/^remote\s+(\S+)\s+(\d+)(?:\s+(\S+))?/m);
+const isServer = !remoteMatch && (/^server\s+/m.test(text) || /^server-ipv6\s+/m.test(text) || /^mode\s+server\b/m.test(text) || /^tls-server\b/m.test(text));
+const role = isServer ? OPENVPN.ROLE.SERVER : OPENVPN.ROLE.CLIENT;
+const rolePrefix = role + '_';
+
+const extractAndSaveBlock = async function (tagName, destFileName, directiveName) {
+const re = new RegExp('<' + tagName + '>([\\s\\S]*?)<\\/' + tagName + '>', 'm');
+const m = text.match(re);
+if (!m || !m[1] || !m[1].trim()) return false;
+
+const blockBody = m[1].trim();
+const tmpFile = 'tmp_ext_' + tagName + '_' + instanceId + '.pem';
+await secureWriteFile(CFG.FILE.dir_keys + tmpFile, blockBody + '\n');
+const keyInfo = await appData.keygenClass.getKeyMeta(tmpFile, luci_app_openvpn_plus);
+await secureRemoveFile(CFG.FILE.dir_keys + tmpFile);
+
+if (keyInfo && keyInfo.valid === false) {
+throw new Error(ICON.ERROR + ' ' + TXT.ERROR.key_check_failed + ' (<' + tagName + '>)');
+}
+
+await secureWriteFile(CFG.FILE.dir_keys + destFileName, blockBody + '\n');
+text = text.replace(re, directiveName + ' ' + CFG.FILE.dir_keys + destFileName);
+return true;
+};
+
+await extractAndSaveBlock('ca', 'ca_' + instanceId + '.crt', 'ca');
+await extractAndSaveBlock('cert', rolePrefix + instanceId + '.crt', 'cert');
+await extractAndSaveBlock('key', rolePrefix + instanceId + '.key', 'key');
+await extractAndSaveBlock('tls-crypt-v2', rolePrefix + instanceId + '.tls2.key', 'tls-crypt-v2');
+if (isServer) {
+await extractAndSaveBlock('dh', 'dh_' + instanceId + '.pem', 'dh');
+}
+
+const cleanedLines = [];
+const rawLines = text.split('\n');
+let hasStatusLine = false;
+let hasStatusVerLine = false;
+let explicitDevName = '';
+
+for (let i = 0; i < rawLines.length; i++) {
+let line = rawLines[i];
+const trimLine = line.trim();
+
+if (/^(?:up|down)\s+.*(?:update-resolv-conf|update-systemd-resolved|ovpn-linkup|ovpn-linkdown)/i.test(trimLine)) {
+continue;
+}
+if (/^(?:daemon|writepid\s+|engine\s+cryptodev|dev-type\s+|dev-node\s+)/i.test(trimLine)) {
+continue;
+}
+if (isServer && /^local\s+\S+/i.test(trimLine)) {
+cleanedLines.push('# ' + trimLine + ' (disabled on import)');
+continue;
+}
+if (!isServer && /^remote\s+(\S+)\s+(\d+)\s+(\S+)/i.test(trimLine)) {
+const rM = trimLine.match(/^remote\s+(\S+)\s+(\d+)\s+(\S+)(.*)$/i);
+cleanedLines.push('remote ' + rM[1] + ' ' + rM[2] + (rM[4] || ''));
+if (!/^proto\s+/m.test(text)) {
+cleanedLines.push('proto ' + rM[3].toLowerCase());
+}
+continue;
+}
+if (/^dev\s+/i.test(trimLine)) {
+const devParts = trimLine.split(/\s+/);
+const rawDev = devParts[1] || 'tun';
+if (/^(?:tun|tap)\d+$/i.test(rawDev)) {
+explicitDevName = rawDev;
+} else {
+explicitDevName = 'tun' + String(instNum - 1);
+line = 'dev ' + explicitDevName;
+}
+}
+if (/^status\s+/i.test(trimLine)) {
+hasStatusLine = true;
+line = 'status /var/run/openvpn.' + instanceId + '.status 5';
+}
+if (/^status-version\s+/i.test(trimLine)) {
+hasStatusVerLine = true;
+line = 'status-version 1';
+}
+cleanedLines.push(line);
+}
+
+if (!explicitDevName) {
+explicitDevName = 'tun' + String(instNum - 1);
+cleanedLines.unshift('dev ' + explicitDevName);
+}
+if (!hasStatusLine) {
+cleanedLines.push('status /var/run/openvpn.' + instanceId + '.status 5');
+}
+if (!hasStatusVerLine) {
+cleanedLines.push('status-version 1');
+}
+
+const finalConf = cleanedLines.join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n';
+await secureWriteFile(CFG.FILE.dir_cfg + instanceId + '.conf', finalConf);
+
+const parsedPort = appData.statusClass.parsePortFromConfig(role, finalConf) || appData.statusClass.calcPortFromId(instanceId, instNum);
+const parsedProto = appData.statusClass.parseProtoFromConfig(finalConf);
+const cnameMatch = finalConf.match(/^setenv\s+client-cname\s+([^\n]+)/m);
+const remoteLanMatch = finalConf.match(/^setenv\s+remotelan\s+([^\n]+)/m);
+
+return {
+isCryptoUpdateOnly: false,
+isServerBackup: isServer,
+externalMode: true,
+remoteServer: remoteMatch ? remoteMatch[1].trim() : '',
+remoteServerLan: remoteLanMatch ? remoteLanMatch[1].trim() : '',
+port: parsedPort,
+proto: parsedProto,
+cname: cnameMatch ? cnameMatch[1].trim() : '',
+devName: explicitDevName
+};
+};
+
+const importOvpnClientProfile = async function (ovpnContent, instanceId, appData, importOptions) {
+if (ovpnContent && ovpnContent.trim()) {
+const sanitized = sanitizeInputText(ovpnContent);
+const isSrv = !/^remote\s+(\S+)\s+(\d+)/m.test(sanitized) && (/^server\s+/m.test(sanitized) || /^server-ipv6\s+/m.test(sanitized) || /^mode\s+server\b/m.test(sanitized) || /^tls-server\b/m.test(sanitized));
+if ((importOptions && importOptions.externalMode === true) || isSrv) {
+return await importExternalOvpnProfile(sanitized, instanceId, appData, importOptions || {});
+}
+}
 	if (!ovpnContent || !ovpnContent.trim()) {
 		throw new Error(ICON.ERROR + TXT.ERROR.upload_key_empty);
 	}
@@ -3676,7 +3808,7 @@ const renderStatusControlBox = function (ovpnInitialState, addServerBtn, addClie
 
 
 	return E('div', { 'style': 'margin-bottom:25px; width:100%;' }, [
-		E('h2', { 'style': 'font-weight:bold; margin:0 0 10px 0; padding:0;' }, TXT.INFO.title_main),
+		E('h2', { 'style': 'font-weight:bold; margin:0 0 10px 0; padding:0; display:flex; align-items:center; gap:10px; flex-wrap:wrap;' }, [TXT.INFO.title_main, E('span', { 'style': 'font-size:12px; font-weight:normal; padding:2px 8px; border-radius:4px; background:var(--background-color-medium, #f4f4f5); border:1px solid var(--border-color-medium, #cbd5e1); color:var(--text-color-medium, #71717a);' }, 'v' + (FORK_VERSION.indexOf('__') === 0 ? '1.1.0-dev' : FORK_VERSION))]),
 		E('p', { 'style': 'font-style:normal; margin-bottom:20px; color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff);' }, TXT.MSG.manage_instance),
 		E('fieldset', { 'class': 'class_fieldset', 'style': 'margin-bottom:5px; padding:0; border:0; background:transparent;' }, [
 			E('div', { 'style': 'display:flex; align-items:flex-start; justify-content:space-between; padding:3px 0; margin:0; min-height:0; width:100%;' }, [
@@ -4481,7 +4613,7 @@ const renderInstanceBox = function (s, idx, appData) {
 
 			renderPortAlertBox(instObj, role, appData),
 
-			(L.uci.get(CFG.CMD.openvpn, instance_id, 'manual_fw') === '1') ? '' : renderKeysBox(instance_id, displayId, role, ovpnProfileBtn, keygenBackupBtn, appData),
+			((L.uci.get(CFG.CMD.openvpn, instance_id, 'manual_fw') === '1' && confContent.indexOf('<ca>') !== -1)) ? '' : renderKeysBox(instance_id, displayId, role, ovpnProfileBtn, keygenBackupBtn, appData),
 
 			renderConfigEditor(instance_id, txtArea, saveBtn),
 
@@ -4552,9 +4684,17 @@ const createInstance = async function (newInstanceItem, appData, wizardParams) {
 	L.uci.set(CFG.CMD.openvpn, newInstanceItem.id, 'role', newInstanceItem.role);
 	L.uci.set(CFG.CMD.openvpn, newInstanceItem.id, 'config', CFG.FILE.dir_cfg + newInstanceItem.id + '.conf');
 
-	if ((wizardParams) && (wizardParams.displayName)) {
-		L.uci.set(CFG.CMD.openvpn, newInstanceItem.id, 'displayname', wizardParams.displayName);
-	}
+if ((wizardParams) && (wizardParams.displayName)) {
+L.uci.set(CFG.CMD.openvpn, newInstanceItem.id, 'displayname', wizardParams.displayName);
+}
+if ((wizardParams) && (wizardParams.devName)) {
+L.uci.set(CFG.CMD.openvpn, newInstanceItem.id, 'devname', wizardParams.devName);
+}
+if ((wizardParams) && (wizardParams.fwMode === 'manual')) {
+L.uci.set(CFG.CMD.openvpn, newInstanceItem.id, 'manual_fw', '1');
+} else if ((wizardParams) && (wizardParams.fwMode === 'nat')) {
+L.uci.set(CFG.CMD.openvpn, newInstanceItem.id, 'vpn_masq', '1');
+}
 
 	// Push the item into appData.instances right before saving to keep browser RAM synchronous
 	if (Array.isArray(appData.instances)) {
@@ -4571,7 +4711,7 @@ const createInstance = async function (newInstanceItem, appData, wizardParams) {
 	}
 
 	// create firewall rules of new isntance
-	await syncInstanceFirewallRule(newInstanceItem.id, newInstanceItem, newInstanceItem.role, newInstanceItem.port, newInstanceItem.proto, serverSiteToSite, floodGuardEnabled, appData, newInstanceItem.confContent);
+	if (!wizardParams || wizardParams.fwMode !== 'manual') { await syncInstanceFirewallRule(newInstanceItem.id, newInstanceItem, newInstanceItem.role, newInstanceItem.port, newInstanceItem.proto, serverSiteToSite, floodGuardEnabled, appData, newInstanceItem.confContent); }
 
 	// if necessary sort uci openvpn instance enties (e.g. openvpn.instance2 openvpn.instance1 -> openvpn.instance1 openvpn.instance2)
 	ovpnServiceStartStop.uciSort = true;
@@ -4586,28 +4726,28 @@ const addNewInstance = async function (roleType, appData, wizardParams, optional
 
 	const nextNum = getNextInstanceNumber(appData);
 	const nextId = CFG.ID.instance + nextNum;
-	const devName = appData.statusClass.getDevName(nextId, nextNum, true);
+const devName = appData.statusClass.getDevName(nextId, nextNum, true);
+const effectiveDevName = (wizardParams && wizardParams.devName) ? wizardParams.devName : devName;
+const newInstanceItem = Object.assign({}, appData.statusClass.INSTANCE_TEMPLATE, {
+id: nextId,
+instNum: nextNum,
+devName: effectiveDevName,
+role: roleType,
+connectedClients: []
+});
 
-	const newInstanceItem = Object.assign({}, appData.statusClass.INSTANCE_TEMPLATE, {
-		id: nextId,
-		instNum: nextNum,
-		devName: devName,
-		role: roleType,
-		connectedClients: []
-	});
+let openKeygenModal = false;
+if (newInstanceItem.role === OPENVPN.ROLE.SERVER) {
+openKeygenModal = true;
+}
 
-	let openKeygenModal = false;
-	if (newInstanceItem.role === OPENVPN.ROLE.SERVER) {
-		openKeygenModal = true;
-	}
-
-	if ((wizardParams) && (wizardParams.role === OPENVPN.ROLE.SERVER)) {
-		if (wizardParams.isServerBackup === true) {
-			openKeygenModal = false;
-		} else {
-			openKeygenModal = true;
-		}
-	}
+if ((wizardParams) && (wizardParams.role === OPENVPN.ROLE.SERVER)) {
+if (wizardParams.isServerBackup === true || wizardParams.externalMode === true) {
+openKeygenModal = false;
+} else {
+openKeygenModal = true;
+}
+}
 
 	// Trigger the automated key allocation modal for ALL server installations
 	if (openKeygenModal) {
@@ -5036,6 +5176,7 @@ const syncInstanceFirewallRule = async function (instance_id, instObj, role, cus
 		safeUciSet(CFG.CMD.firewall, fwZoneSection, 'forward', 'ACCEPT');
 		safeUciSet(CFG.CMD.firewall, fwZoneSection, 'mtu_fix', '1');
 		safeUciSet(CFG.CMD.firewall, fwZoneSection, 'enabled', '1');
+		safeUciSet(CFG.CMD.firewall, fwZoneSection, 'masq', (L.uci.get(CFG.CMD.openvpn, instance_id, 'vpn_masq') === '1') ? '1' : '0');
 
 		// Resolve the main local LAN zone safely
 		const fwSections = L.uci.sections(CFG.CMD.firewall, 'zone') || [];

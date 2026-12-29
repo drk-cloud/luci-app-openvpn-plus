@@ -443,6 +443,20 @@ const refreshNetStat = async function (instances) {
 };
 
 /**
+ * Formats a Date object in explicit 24-hour DD.MM.YYYY, HH:MM:SS format
+ */
+const formatStatusDate = function (dateObj) {
+	if (!dateObj || isNaN(dateObj.getTime())) {
+		return '';
+	}
+	const pad = function (n) {
+		return (n < 10 ? '0' : '') + n;
+	};
+	return pad(dateObj.getDate()) + '.' + pad(dateObj.getMonth() + 1) + '.' + dateObj.getFullYear() + ', ' +
+		pad(dateObj.getHours()) + ':' + pad(dateObj.getMinutes()) + ':' + pad(dateObj.getSeconds());
+};
+
+/**
  * Parses client IP addresses from the OpenVPN status log text file
  */
 const parseConnectedClients = function (statusContent, inst) {
@@ -471,7 +485,7 @@ const parseConnectedClients = function (statusContent, inst) {
 				if (datePart) {
 					const parsedDate = new Date(datePart.trim().replace(/-/g, '/'));
 					if (!isNaN(parsedDate.getTime())) {
-						logDateStr = parsedDate.toLocaleString();
+						logDateStr = formatStatusDate(parsedDate);
 						timestampMs = parsedDate.getTime();
 					}
 				}
@@ -495,7 +509,7 @@ const parseConnectedClients = function (statusContent, inst) {
 			realAddress: inst.remoteClient,
 			bytesReceived: bytesRxInt,
 			bytesSent: bytesTxInt,
-			connectedSince: logDateStr || new Date().toLocaleString(),
+			connectedSince: logDateStr || formatStatusDate(new Date()),
 			timeMs: timestampMs || new Date().getTime()
 		});
 		connectedClients.push(client);
@@ -528,7 +542,7 @@ const parseConnectedClients = function (statusContent, inst) {
 					let timestampMs = 0;
 					const parsedClientDate = new Date(formattedDate.replace(/-/g, '/'));
 					if (!isNaN(parsedClientDate.getTime())) {
-						formattedDate = parsedClientDate.toLocaleString();
+						formattedDate = formatStatusDate(parsedClientDate);
 						timestampMs = parsedClientDate.getTime();
 					}
 
@@ -1237,7 +1251,13 @@ devName = devMatch[1];
 			inst.localIp = OPENVPN.IPv4.LOOPBACK;
 			inst.remoteClient = remoteIp + ':' + remotePort;
 		} else if (role === OPENVPN.ROLE.SERVER) {
-			if (cleanLine.indexOf('server ') === 0) {
+			if (cleanLine.indexOf('local ') === 0) {
+				var lParts = cleanLine.split(/\s+/);
+				if (lParts.length >= 2) {
+					inst.localIp = lParts[1];
+					inst._hasBindLocal = true;
+				}
+			} else if (cleanLine.indexOf('server ') === 0 && !inst._hasBindLocal) {
 				var sParts = cleanLine.split(/\s+/);
 				if (sParts.length >= 2) inst.localIp = sParts[1].replace(/\.0$/, '.1');
 			}
@@ -1366,8 +1386,8 @@ const getConnectedClientsStatus = async function (inst) {
 /**
  * Reads the active runtime status and telemetry fields
  */
-const readSingleInstanceStatus = async function (id, instancesObj, currentUptime) {
-	const instNum = getInstanceNumber(id);
+const readSingleInstanceStatus = async function (id, instancesObj, currentUptime, fallbackNum) {
+	const instNum = getInstanceNumber(id, fallbackNum);
 	const path_conf = CFG.FILE.dir_cfg + id + '.conf';
 	const role = L.uci.get(CFG.CMD.openvpn, id, 'role') || OPENVPN.ROLE.SERVER;
 	const devName = getDevName(id, instNum, false);
@@ -1422,12 +1442,13 @@ const readInstanceStatus = async function (ovpnUciSections, instancesObj, system
 		const ovpnSections = Array.isArray(ovpnUciSections) ? ovpnUciSections : [];
 
 		// Modern, flat iterator to populate the background scanning registers
-		for (const section of ovpnSections) {
+		for (let sIdx = 0; sIdx < ovpnSections.length; sIdx++) {
+			const section = ovpnSections[sIdx];
 			if (!section) continue;
 			const id = section['.name'];
 
 			// Push the independent worker promises into the central pipeline array container
-			instPromises.push(readSingleInstanceStatus(id, instancesObj, currentUptime));
+			instPromises.push(readSingleInstanceStatus(id, instancesObj, currentUptime, sIdx + 1));
 		}
 		// Fire all configuration scans simultaneously in parallel for rapid modal loads
 		return await Promise.all(instPromises);
@@ -1645,7 +1666,7 @@ const getStatusTable = function (instances, systemUptime, isLiveRefresh, pending
 
 		// Push the complete generated row node array into the table loop memory
 		tableRows.push(E('tr', { 'class': rowStyleClass }, [
-			E('td', { 'class': 'td' }, '#' + inst.instNum),
+			E('td', { 'class': 'td' }, '#' + (i + 1)),
 			E('td', { 'class': 'td', 'style': 'font-weight:bold;' }, displayId),
 			E('td', { 'class': 'td' }, typeBadge),
 			E('td', { 'class': 'td' }, statusBadge),

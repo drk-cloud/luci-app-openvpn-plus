@@ -1898,7 +1898,7 @@ ucisortovpn() {
 			{
 				orig = $0;
 				gsub(/[^0-9]/, "", $0);
-				print $0, orig;
+				print ($0 == "" ? 999999 : $0), orig;
 			}
 		'
 		local sorted_sections
@@ -2762,8 +2762,25 @@ keygen_worker() {
 	return $exit_code
 }
 
+mkdirccd() {
+	shift
+	if [ "$#" -ne 1 ]; then
+		printf "%s\n" "ERROR: Invalid number of parameters." >&2
+		return 1
+	fi
+	local ccd_name="$1"
+	if ! internal_checkname "$ccd_name"; then
+		printf "%s\n" "ERROR: Invalid character format in ccd name." >&2
+		return 1
+	fi
+	local ccd_dir="/etc/openvpn/ccd_${ccd_name}"
+	mkdir -p "$ccd_dir" && chmod 755 "$ccd_dir"
+	printf "%s\n" "$ccd_dir"
+	return 0
+}
+
 usage() {
-	local args="{getl3dev|getmac|lanip|getnetstat|bestcrypto|readstatus|readfile|writefile|removefile|statfile|ovpnver|ovpnstart|ovpnrestart|ovpnstop|ovpnservice|firewallservice|firewallnft|openssldgst|symlink|iroute|cleanipdns|checkip|resolveip|checkport|checksroute|checkddns|publicip|wgetddns|ddnsservice|ucisortovpn|cleanup|keymeta|keygenclean|initkeys|keygen} [parameters]"
+	local args="{getl3dev|getmac|lanip|getnetstat|bestcrypto|readstatus|readfile|writefile|removefile|statfile|ovpnver|ovpnstart|ovpnrestart|ovpnstop|ovpnservice|firewallservice|firewallnft|openssldgst|symlink|iroute|cleanipdns|checkip|resolveip|checkport|checksroute|checkddns|publicip|wgetddns|ddnsservice|ucisortovpn|cleanup|keymeta|keygenclean|mkdirccd|initkeys|keygen} [parameters]"
 	# Check if the user gave an argument
 	if [ -z "$1" ]; then
 		echo "Usage: $0 $args"
@@ -2807,6 +2824,7 @@ case "$1" in
 	cleanup)        cleanup ;;
 	keymeta)        keymeta "$@" ;;
 	keygenclean)	keygenclean ;;
+	mkdirccd)		mkdirccd "$@" ;;
 
 	# async worker with start-stop-daemon
 	firewallservice)		firewallservice_async "$@" ;;

@@ -63,6 +63,7 @@ const TXT = {
 	BTN: {
 		add_client: _('Add Client Instance'),
 		add_server: _('Add Server Instance'),
+		import_external: _('Import external profiles'),
 		backup: _('Backup'),
 		cancel: _('Cancel'),
 		change: _('Change'),
@@ -2060,7 +2061,11 @@ const cleanedLines = [];
 const rawLines = text.split('\n');
 let hasStatusLine = false;
 let hasStatusVerLine = false;
+let hasLocalLine = false;
+let hasCcdLine = false;
 let explicitDevName = '';
+const bindLanIp = (isServer && importOptions && importOptions.bindLanIp) ? String(importOptions.bindLanIp).trim() : '';
+const targetCcdDir = (isServer && importOptions && importOptions.ccdDir) ? String(importOptions.ccdDir).trim() : '';
 
 for (let i = 0; i < rawLines.length; i++) {
 let line = rawLines[i];
@@ -2073,7 +2078,17 @@ if (/^(?:daemon|writepid\s+|engine\s+cryptodev|dev-type\s+|dev-node\s+)/i.test(t
 continue;
 }
 if (isServer && /^local\s+\S+/i.test(trimLine)) {
+if (bindLanIp) {
+cleanedLines.push('local ' + bindLanIp);
+hasLocalLine = true;
+} else {
 cleanedLines.push('# ' + trimLine + ' (disabled on import)');
+}
+continue;
+}
+if (isServer && targetCcdDir && /^client-config-dir\s+/i.test(trimLine)) {
+cleanedLines.push('client-config-dir ' + targetCcdDir);
+hasCcdLine = true;
 continue;
 }
 if (!isServer && /^remote\s+(\S+)\s+(\d+)\s+(\S+)/i.test(trimLine)) {
@@ -2112,6 +2127,15 @@ cleanedLines.push(line);
 if (!explicitDevName) {
 explicitDevName = getNextFreeExtDev('tun');
 cleanedLines.unshift('dev ' + explicitDevName);
+}
+if (isServer && bindLanIp && !hasLocalLine) {
+cleanedLines.splice(1, 0, 'local ' + bindLanIp);
+}
+if (isServer && targetCcdDir) {
+await luci_app_openvpn_plus(['mkdirccd', instanceId]);
+if (!hasCcdLine) {
+cleanedLines.push('client-config-dir ' + targetCcdDir);
+}
 }
 if (!hasStatusLine) {
 cleanedLines.push('status /var/run/openvpn.' + instanceId + '.status 5');
@@ -3730,6 +3754,21 @@ const handelEnableOpenVPN = function (ovpnUciSections, ifaceBoxMasterNode, addSe
 };
 
 /**
+ * Open dedicated External Profile Import modal
+ */
+const openExternalImportBtnClick = function (appData) {
+	const newInstNumber = getNextInstanceNumber(appData);
+	const externalData = {
+		appData: appData,
+		addNewInstanceCallback: addNewInstance,
+		networkCallbacks: networkCallbacks,
+		importExternalOvpnProfileCallback: importExternalOvpnProfile,
+		instanceNumber: newInstNumber
+	};
+	appData.wizardClass.openExternalImportModal(externalData);
+};
+
+/**
  * Open Wizard normally
  */
 const openWizardBtnClick = function (appData, newInstNumber, hideClient) {
@@ -3777,11 +3816,20 @@ const renderStatusControlBox = function (ovpnInitialState, addServerBtn, addClie
 		E('span', {}, TXT.INFO.wizard + ' ...')
 	]);
 
+	const openExternalImportBtn = E('button', {
+		'class': 'cbi-button cbi-button-action',
+		'style': 'text-shadow: none !important; white-space: nowrap; padding: 6px 16px; font-weight: bold; display: inline-flex; align-items: center; justify-content: center; gap: 8px;'
+	}, [
+		E('span', { 'style': 'font-size: 16px; line-height: 1;' }, ICON.IMPORT),
+		E('span', {}, TXT.BTN.import_external)
+	]);
+
 	// Right control container with a crisp vertical layout to stack buttons
 	const rightControlContainer = E('div', {
-		'style': 'display:flex; flex-direction:column; gap:25px; align-items:stretch; margin-left:auto;'
+		'style': 'display:flex; flex-direction:column; gap:12px; align-items:stretch; margin-left:auto;'
 	}, [
 		openWizardBtn,
+		openExternalImportBtn,
 		btnEnableOpenVPN
 	]);
 
@@ -3835,6 +3883,11 @@ const renderStatusControlBox = function (ovpnInitialState, addServerBtn, addClie
 	openWizardBtn.addEventListener('click', function (ev) {
 		ev.preventDefault();
 		openWizardBtnClick(appData, newInstNumber, false)
+	});
+
+	openExternalImportBtn.addEventListener('click', function (ev) {
+		ev.preventDefault();
+		openExternalImportBtnClick(appData);
 	});
 
 
@@ -4590,7 +4643,7 @@ const renderInstanceBox = function (s, idx, appData) {
 		'wrap': 'off'
 	}, confContent);
 
-	const saveBtn = E('button', { 'class': 'btn cbi-button cbi-button-save; display:none;' }, TXT.BTN.save_config + ': ' + displayId);
+	const saveBtn = E('button', { 'class': 'btn cbi-button cbi-button-save' }, TXT.BTN.save_config + ': ' + displayId);
 	const cNotice = E('span', { 'class': 'text-danger', 'style': 'font-weight:bold; margin-left:15px; display:none;' }, ICON.WARNING + ' ' + TXT.BTN.click_save_apply);
 	const dNotice = E('span', { 'class': 'text-danger', 'style': 'font-weight:bold; font-size:12px; display:none;' }, ICON.WARNING + ' ' + TXT.BTN.click_save_apply);
 	const delBtn = E('button', { 'class': 'btn cbi-button cbi-button-remove', 'style': 'float:right;' }, TXT.BTN.del_instance);
@@ -4756,7 +4809,7 @@ L.uci.set(CFG.CMD.openvpn, newInstanceItem.id, 'vpn_masq', '1');
 const addNewInstance = async function (roleType, appData, wizardParams, optionalShowBtnCancel) {
 
 	const nextNum = getNextInstanceNumber(appData);
-	const nextId = CFG.ID.instance + nextNum;
+	const nextId = (wizardParams && wizardParams.customInstanceId) ? wizardParams.customInstanceId : (CFG.ID.instance + nextNum);
 const devName = appData.statusClass.getDevName(nextId, nextNum, true);
 const effectiveDevName = (wizardParams && wizardParams.devName) ? wizardParams.devName : devName;
 const newInstanceItem = Object.assign({}, appData.statusClass.INSTANCE_TEMPLATE, {

@@ -35,6 +35,7 @@ const TXT = {
 		import_profile: _('Import Profile'),
 		importing_profile: _('Importing profile...'),
 		imported_clients: _('Imported Client'),
+		imported_server: _('Imported Server'),
 		imported_failed: _('Import Failed:'),
 		inside_port: _('Inside Port'),
 		internal_port: _('Internal Port'),
@@ -1137,7 +1138,7 @@ clients: [],
 role: isImportedServer ? OPENVPN.ROLE.SERVER : OPENVPN.ROLE.CLIENT,
 port: extractedParams.port,
 proto: extractedParams.proto,
-displayName: extractedParams.cname || cleanCustomName || TXT.INFO.imported_clients,
+displayName: extractedParams.cname || cleanCustomName || (isImportedServer ? TXT.INFO.imported_server : TXT.INFO.imported_clients),
 strategy: OPENVPN.STRATEGY.STANDARD,
 remoteServer: extractedParams.remoteServer,
 remoteServerLan: extractedParams.remoteServerLan,
@@ -1571,7 +1572,7 @@ const externalCheckbox = E('input', {
 const fwModeSelect = E('select', { 'class': 'cbi-input-select', 'style': 'width:100%; max-width:380px;' }, [
 E('option', { 'value': 's2s' }, _('Auto Firewall (Site-to-Site, no NAT)')),
 E('option', { 'value': 'nat' }, _('Auto Firewall + Masquerade (VPN Gateway / Internet)')),
-E('option', { 'value': 'manual' }, _('Manual Firewall (keep existing zones, manual_fw=1)'))
+E('option', { 'value': 'manual' }, _('Manual Firewall (do not create or modify zones/interfaces)'))
 ]);
 const customOptionsBox = E('div', { 'style': 'display:none; margin-top:10px; padding-top:10px; border-top:1px dashed var(--border-color-medium, #cbd5e1);' }, [
 E('label', { 'for': 'ovpn_external_preserve_cb', 'style': 'display:inline-flex; align-items:center; cursor:pointer; font-weight:bold; margin-bottom:10px;' }, [
@@ -2934,6 +2935,357 @@ const openWizardModal = function (wizardData, optionalHideClient) {
 };
 
 /**
+ * Sanitizes a user-supplied profile name into a safe short UCI section ID ([a-z0-9_], max 12 chars)
+ */
+const buildSafeInstanceId = function (rawName, fallbackNum, appData) {
+	const translitMap = {
+		'\u0430': 'a', '\u0431': 'b', '\u0432': 'v', '\u0433': 'g', '\u0434': 'd', '\u0435': 'e', '\u0451': 'e', '\u0436': 'zh',
+		'\u0437': 'z', '\u0438': 'i', '\u0439': 'y', '\u043a': 'k', '\u043b': 'l', '\u043c': 'm', '\u043d': 'n', '\u043e': 'o',
+		'\u043f': 'p', '\u0440': 'r', '\u0441': 's', '\u0442': 't', '\u0443': 'u', '\u0444': 'f', '\u0445': 'h', '\u0446': 'ts',
+		'\u0447': 'ch', '\u0448': 'sh', '\u0449': 'sch', '\u044a': '', '\u044b': 'y', '\u044c': '', '\u044d': 'e', '\u044e': 'yu', '\u044f': 'ya'
+	};
+	let base = String(rawName || '').trim().toLowerCase();
+	let mapped = '';
+	for (let i = 0; i < base.length; i++) {
+		const ch = base.charAt(i);
+		mapped += (Object.prototype.hasOwnProperty.call(translitMap, ch)) ? translitMap[ch] : ch;
+	}
+	let slug = mapped.replace(/[^a-z0-9_]+/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '');
+	if (/^\d/.test(slug)) {
+		slug = 'v_' + slug;
+	}
+	if (slug.length > 12) {
+		slug = slug.substring(0, 12).replace(/_+$/g, '');
+	}
+	if (!slug) {
+		slug = 'instance' + (fallbackNum || 1);
+	}
+
+	const isUsed = function (candidate) {
+		if (L.uci && L.uci.get('openvpn', candidate)) return true;
+		if (appData && Array.isArray(appData.ovpnUciSections)) {
+			for (let k = 0; k < appData.ovpnUciSections.length; k++) {
+				if (appData.ovpnUciSections[k] && appData.ovpnUciSections[k]['.name'] === candidate) return true;
+			}
+		}
+		return false;
+	};
+
+	if (!isUsed(slug)) {
+		return slug;
+	}
+	for (let suffix = 2; suffix < 99; suffix++) {
+		const sfxStr = '_' + suffix;
+		const head = slug.substring(0, Math.max(1, 12 - sfxStr.length)).replace(/_+$/g, '');
+		const candidate = head + sfxStr;
+		if (!isUsed(candidate)) {
+			return candidate;
+		}
+	}
+	return 'instance' + (fallbackNum || 1);
+};
+
+/**
+ * Dedicated modal for importing external .ovpn / .conf profiles (pfSense, MikroTik, custom servers & clients)
+ */
+const openExternalImportModal = function (externalData) {
+	const appData = externalData.appData;
+	const fallbackNum = externalData.instanceNumber || 1;
+
+	let uploadedRawText = '';
+	let detectedIsServer = false;
+	let detectedHasCcd = false;
+	let baseFileName = '';
+	let detectedLanIp = '';
+	let userEditedName = false;
+
+	const fileInput = E('input', {
+		'type': 'file',
+		'accept': '.ovpn,.conf',
+		'style': 'display:none;'
+	});
+
+	const chooseBtn = E('button', {
+		'class': 'cbi-button cbi-button-neutral',
+		'style': 'margin-right:10px; font-weight:bold; min-width:140px;',
+		'click': function (ev) {
+			ev.preventDefault();
+			fileInput.click();
+		}
+	}, [ICON.IMPORT + TXT.BTN.choose_file]);
+
+	const fileNameLabel = E('span', {
+		'style': 'font-style:italic; font-size:13px; color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff);'
+	}, TXT.MSG.no_file_choosen);
+
+	const nameInput = E('input', {
+		'type': 'text',
+		'class': 'cbi-input-text',
+		'placeholder': _('e.g. PfSenseMain, OfficeBrest'),
+		'style': 'width:100%; font-weight:bold;'
+	});
+
+	const idPreviewLine = E('div', {
+		'style': 'margin-top:4px; font-size:11px; font-family:var(--font-monospace, monospace); color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff);'
+	}, '');
+
+	const fwModeSelect = E('select', { 'class': 'cbi-input-select', 'style': 'width:100%;' }, [
+		E('option', { 'value': 's2s' }, _('Auto Firewall (Site-to-Site, no NAT)')),
+		E('option', { 'value': 'nat' }, _('Auto Firewall + Masquerade (VPN Gateway / Internet)')),
+		E('option', { 'value': 'manual' }, _('Manual Firewall (do not create or modify zones/interfaces)'))
+	]);
+
+	const bindLanCb = E('input', {
+		'type': 'checkbox',
+		'id': 'ext_bind_lan_cb',
+		'checked': 'checked',
+		'style': 'width:16px; height:16px; margin:0 8px 0 0; cursor:pointer;'
+	});
+	const bindLanText = E('span', {}, _('Bind server to LAN IP (br-lan) for Multi-WAN / mwan3'));
+
+	const ccdCb = E('input', {
+		'type': 'checkbox',
+		'id': 'ext_ccd_dir_cb',
+		'style': 'width:16px; height:16px; margin:0 8px 0 0; cursor:pointer;'
+	});
+	const ccdText = E('span', {}, _('Create per-instance CCD folder (/etc/openvpn/ccd_...)'));
+
+	const serverOptionsBox = E('div', {
+		'style': 'display:none; margin-top:12px; padding:10px 12px; border-radius:4px; border:1px dashed var(--border-color-medium, #cbd5e1); background:var(--background-color-medium, #f4f4f5);'
+	}, [
+		E('div', { 'style': 'margin-bottom:8px;' }, [
+			E('label', { 'for': 'ext_bind_lan_cb', 'style': 'display:inline-flex; align-items:center; cursor:pointer; font-weight:bold;' }, [
+				bindLanCb,
+				bindLanText
+			]),
+			E('div', { 'style': 'font-size:11px; margin-left:24px; color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff);' },
+				_('Adds local <br-lan IP> to server config (configure WAN port forwards manually).')
+			)
+		]),
+		E('div', {}, [
+			E('label', { 'for': 'ext_ccd_dir_cb', 'style': 'display:inline-flex; align-items:center; cursor:pointer; font-weight:bold;' }, [
+				ccdCb,
+				ccdText
+			])
+		])
+	]);
+
+	const messageBox = E('div', { 'style': 'margin: 15px 0; display: none;' });
+	const importBtn = E('button', { 'class': 'cbi-button cbi-button-action important', 'disabled': true, 'style': 'margin-right:10px;' }, ICON.IMPORT + _('Import Profile'));
+	const cancelBtn = E('button', { 'class': 'cbi-button cbi-button-neutral' }, TXT.BTN.cancel);
+
+	const updatePreview = function () {
+		const rawName = sanitizeInputLine(nameInput.value) || baseFileName;
+		const previewId = buildSafeInstanceId(rawName, fallbackNum, appData);
+		idPreviewLine.textContent = _('UCI ID: ') + previewId + '   |   ' + _('Zone: vpn_zone_') + previewId;
+		ccdText.textContent = _('Create per-instance CCD folder (/etc/openvpn/ccd_') + previewId + ')';
+	};
+
+	nameInput.addEventListener('input', function () {
+		userEditedName = (sanitizeInputLine(nameInput.value) !== '');
+		updatePreview();
+	});
+
+	if (externalData.networkCallbacks && typeof externalData.networkCallbacks.getLanIp === 'function') {
+		externalData.networkCallbacks.getLanIp(true).then(function (ip) {
+			if (ip && ip !== '0.0.0.0') {
+				detectedLanIp = String(ip).split('/')[0].trim();
+				bindLanText.textContent = _('Bind server to LAN IP (br-lan: ') + detectedLanIp + ')';
+			}
+		}).catch(function () {});
+	}
+
+	fileInput.addEventListener('change', function (ev) {
+		fileInput.classList.remove('cbi-input-invalid');
+		chooseBtn.classList.remove('cbi-input-invalid');
+		importBtn.disabled = true;
+
+		const files = ev.target.files;
+		if (!files || files.length === 0) {
+			fileNameLabel.textContent = TXT.MSG.no_file_choosen;
+			hideMessage(messageBox);
+			serverOptionsBox.style.display = 'none';
+			uploadedRawText = '';
+			return;
+		}
+
+		const fullName = String(files[0].name || '');
+		fileNameLabel.textContent = fullName;
+		baseFileName = fullName.replace(/\.(ovpn|conf)$/i, '').trim();
+
+		if (!userEditedName && baseFileName) {
+			nameInput.value = baseFileName;
+		}
+		updatePreview();
+
+		const reader = new FileReader();
+		reader.onload = function (e) {
+			const text = sanitizeInputText(e.target.result);
+			if (!text) {
+				chooseBtn.classList.add('cbi-input-invalid');
+				hideMessage(messageBox);
+				serverOptionsBox.style.display = 'none';
+				uploadedRawText = '';
+				return;
+			}
+
+			const remoteMatch = text.match(/^remote\s+(\S+)\s+(\d+)(?:\s+(\S+))?/m);
+			const protoMatch = text.match(/^proto\s+(\S+)/m);
+			const isServerProfile = !remoteMatch && (/^server\s+/m.test(text) || /^server-ipv6\s+/m.test(text) || /^mode\s+server\b/m.test(text) || /^tls-server\b/m.test(text));
+			detectedHasCcd = /^client-config-dir\s+/m.test(text);
+
+			if (remoteMatch) {
+				uploadedRawText = text;
+				detectedIsServer = false;
+				serverOptionsBox.style.display = 'none';
+				const detectedProto = protoMatch ? protoMatch[1] : (remoteMatch[3] ? remoteMatch[3] : OPENVPN.PROTO.udp);
+				const okMsg = E('div', {}, [
+					E('strong', {}, ICON.SUCCESS + ' ' + TXT.INFO.openvpn_profile_valid),
+					E('br'),
+					E('span', {}, ICON.ARROW + ' ' + TXT.INFO.client_profile_detected + ' (External)'),
+					E('br'),
+					E('span', {}, [
+						ICON.ARROW + ' ' + TXT.INFO.server_address + ': ',
+						E('code', { 'style': 'font-weight:bold; color:var(--primary-color-high, #1976d2);' }, remoteMatch[1] + ':' + remoteMatch[2] + ' (' + detectedProto + ')')
+					])
+				]);
+				showMessage(okMsg, MESSAGE_TYPE.OK, messageBox);
+				importBtn.disabled = false;
+			} else if (isServerProfile) {
+				uploadedRawText = text;
+				detectedIsServer = true;
+				ccdCb.checked = detectedHasCcd;
+				serverOptionsBox.style.display = 'block';
+				const portMatch = text.match(/^(?:port|lport)\s+(\d+)/m);
+				const serverProto = protoMatch ? protoMatch[1] : OPENVPN.PROTO.udp;
+				const okMsg = E('div', {}, [
+					E('strong', {}, ICON.SUCCESS + ' ' + TXT.INFO.openvpn_profile_valid),
+					E('br'),
+					E('span', {}, ICON.ARROW + ' ' + TXT.INFO.server_profile_detected + ' (External)'),
+					portMatch ? E('div', {}, ICON.ARROW + ' ' + TXT.INFO.internal_port + ': ' + portMatch[1] + ' (' + serverProto + ')') : ''
+				]);
+				showMessage(okMsg, MESSAGE_TYPE.OK, messageBox);
+				importBtn.disabled = false;
+			} else {
+				uploadedRawText = '';
+				detectedIsServer = false;
+				serverOptionsBox.style.display = 'none';
+				chooseBtn.classList.add('cbi-input-invalid');
+				const errMsg = E('div', {}, [
+					E('strong', {}, ICON.ERROR + ' ' + TXT.ERROR.file_corrupted),
+					E('p', { 'style': 'margin-top:4px;' }, TXT.MSG.please_check_profe_file)
+				]);
+				showMessage(errMsg, MESSAGE_TYPE.ERROR, messageBox);
+			}
+		};
+		reader.readAsText(files[0]);
+	});
+
+	cancelBtn.addEventListener('click', L.ui.hideModal);
+
+	importBtn.addEventListener('click', async function (ev) {
+		ev.preventDefault();
+		if (!uploadedRawText) return;
+
+		importBtn.disabled = true;
+		cancelBtn.disabled = true;
+		importBtn.textContent = ICON.LOADING + TXT.INFO.importing_profile;
+
+		const rawDisplayName = sanitizeInputLine(nameInput.value) || baseFileName;
+		const targetInstanceId = buildSafeInstanceId(rawDisplayName, fallbackNum, appData);
+		const finalDisplayName = rawDisplayName || (detectedIsServer ? TXT.INFO.imported_server : TXT.INFO.imported_clients);
+
+		try {
+			const importOptions = {
+				externalMode: true,
+				fwMode: fwModeSelect.value || 's2s',
+				isServerDetected: detectedIsServer,
+				bindLanIp: (detectedIsServer && bindLanCb.checked && detectedLanIp) ? detectedLanIp : '',
+				ccdDir: (detectedIsServer && ccdCb.checked) ? ('/etc/openvpn/ccd_' + targetInstanceId) : ''
+			};
+			const extractedParams = await externalData.importExternalOvpnProfileCallback(uploadedRawText, targetInstanceId, appData, importOptions);
+
+			const isImportedServer = Boolean(extractedParams.isServerBackup || detectedIsServer);
+			const wizardParams = Object.assign({}, WIZARD_PARAMS_TEMPLATE, {
+				clients: [],
+				customInstanceId: targetInstanceId,
+				role: isImportedServer ? OPENVPN.ROLE.SERVER : OPENVPN.ROLE.CLIENT,
+				port: extractedParams.port,
+				proto: extractedParams.proto,
+				displayName: finalDisplayName,
+				strategy: OPENVPN.STRATEGY.STANDARD,
+				remoteServer: extractedParams.remoteServer,
+				remoteServerLan: extractedParams.remoteServerLan,
+				isApMode: false,
+				ddnsOrPublicIp: '',
+				importedRawOvpn: uploadedRawText,
+				isServerBackup: isImportedServer,
+				externalMode: true,
+				fwMode: fwModeSelect.value || 's2s',
+				devName: extractedParams.devName || ''
+			});
+
+			L.ui.hideModal();
+			await new Promise(window.requestAnimationFrame);
+			await new Promise(window.requestAnimationFrame);
+			await externalData.addNewInstanceCallback(wizardParams.role, appData, wizardParams);
+		} catch (err) {
+			importBtn.disabled = false;
+			cancelBtn.disabled = false;
+			importBtn.textContent = ICON.IMPORT + _('Import Profile');
+			const errorContent = E('div', {}, [
+				E('strong', {}, ICON.ERROR + ' ' + TXT.INFO.imported_failed),
+				E('p', { 'style': 'margin-top:4px;' }, err.message)
+			]);
+			showMessage(errorContent, MESSAGE_TYPE.ERROR, messageBox);
+		}
+	});
+
+	updatePreview();
+
+	if (!document.getElementById('ovpn-plus-wizard-styles')) {
+		const styleNode = E('style', { 'id': 'ovpn-plus-wizard-styles' },
+			'.modal.ovpn-plus-wizard-modal { width: 90%; min-width: 270px; max-width: 900px; }'
+		);
+		document.head.appendChild(styleNode);
+	}
+
+	L.ui.showModal(ICON.IMPORT + ' ' + _('Import external profiles'), [
+		E('div', { 'class': 'cbi-map', 'style': 'width:100%; margin:0 auto;' }, [
+			E('div', { 'class': 'cbi-section' }, [
+				E('div', { 'class': 'cbi-section-descr', 'style': 'margin-bottom:15px;' },
+					_('Import an external OpenVPN server or client configuration (.ovpn / .conf). Keys and certificates will be extracted automatically.')
+				),
+				E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, _('Profile File (.ovpn / .conf)')),
+					E('div', { 'class': 'cbi-value-field', 'style': 'display:inline-flex; align-items:center; width:100%;' }, [
+						fileInput, chooseBtn, fileNameLabel
+					])
+				]),
+				E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, _('Instance Name')),
+					E('div', { 'class': 'cbi-value-field' }, [
+						nameInput,
+						idPreviewLine
+					])
+				]),
+				E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, _('Firewall Mode')),
+					E('div', { 'class': 'cbi-value-field' }, [
+						fwModeSelect,
+						serverOptionsBox
+					])
+				]),
+				messageBox,
+				E('div', { 'style': 'text-align:right; margin-top:20px; border-top:1px solid var(--border-color-medium, #cbd5e1); padding-top:12px;' }, [
+					importBtn, cancelBtn
+				])
+			])
+		])
+	], 'ovpn-plus-wizard-modal');
+};
+
+/**
  * Export the open wizard modal function to LuCI
  */
 return L.Class.extend({
@@ -2942,6 +3294,7 @@ return L.Class.extend({
 	renderSubnetInputs: renderSubnetInputs,
 	renderPortForwardingAlert: renderPortForwardingAlert,
 	getValidCommonName: getValidCommonName,
-	openWizardModal: openWizardModal
+	openWizardModal: openWizardModal,
+	openExternalImportModal: openExternalImportModal
 });
 

@@ -1273,19 +1273,26 @@ const generateServerConfig = async function (appData, newInstanceItem, wizardPar
 	const targetIpv6Subnet = getServerIpv6SubnetFromInstNum(instNum);
 	const optimalDataCipherAES = await checkOptimalDataCipherAES();
 
+	const targetKeyDir = (wizardParams && wizardParams.keyDir) ? wizardParams.keyDir : (newInstanceItem.keyDir || CFG.FILE.dir_keys);
+	const targetCcdDir = (wizardParams && wizardParams.ccdDir) ? wizardParams.ccdDir : (newInstanceItem.ccdDir || '');
+
 	let config = appData.serverTemplate
-		.replace(new RegExp(escapeRegExp(CFG.FILE.ca_def_crt), 'g'), 'ca_' + id + '.crt')
-		.replace(new RegExp(escapeRegExp(CFG.FILE.server_def_crt), 'g'), 'server_' + id + '.crt')
-		.replace(new RegExp(escapeRegExp(CFG.FILE.server_def_key), 'g'), 'server_' + id + '.key')
-		.replace(new RegExp(escapeRegExp(CFG.FILE.dh_def_pem), 'g'), 'dh_' + id + '.pem')
-		.replace(new RegExp(escapeRegExp(CFG.FILE.server_def_tls2), 'g'), 'server_' + id + '.tls2.key')
+		.replace(new RegExp(escapeRegExp(CFG.FILE.dir_keys + CFG.FILE.ca_def_crt), 'g'), targetKeyDir + 'ca_' + id + '.crt')
+		.replace(new RegExp(escapeRegExp(CFG.FILE.dir_keys + CFG.FILE.server_def_crt), 'g'), targetKeyDir + 'server_' + id + '.crt')
+		.replace(new RegExp(escapeRegExp(CFG.FILE.dir_keys + CFG.FILE.server_def_key), 'g'), targetKeyDir + 'server_' + id + '.key')
+		.replace(new RegExp(escapeRegExp(CFG.FILE.dir_keys + CFG.FILE.dh_def_pem), 'g'), targetKeyDir + 'dh_' + id + '.pem')
+		.replace(new RegExp(escapeRegExp(CFG.FILE.dir_keys + CFG.FILE.server_def_tls2), 'g'), targetKeyDir + 'server_' + id + '.tls2.key')
 		.replace(CFG.CONF.dev_tun, CFG.CONF.dev_tun + String(instNum - 1))
 		.replace(/^port\s+\d+/m, 'port ' + chosenPort)
 		.replace(/^setenv\s+portextern\s+\d+/m, 'setenv portextern ' + externPortValue)
 		.replace(/^proto\s+\S+/m, 'proto ' + chosenProto)
 		.replace(/^server\s+10\.8\.0\.0/m, 'server ' + targetIpv4Subnet)
 		.replace(/^server-ipv6\s+fd00:db8:0:1::\/64/m, 'server-ipv6 ' + targetIpv6Subnet)
-		.replace(CFG.CONF.openvpn_instance_status, 'openvpn.instance' + instNum + '.status');
+		.replace(CFG.CONF.openvpn_instance_status, 'openvpn.' + id + '.status');
+
+	if (targetCcdDir) {
+		config += '\n# Per-client CCD directory\nclient-config-dir ' + targetCcdDir + '\n';
+	}
 
 	if (displayName) {
 		config = config.replace(CFG.CONF.modern_vpn_server, CFG.CONF.modern_vpn_server + ' #' + instNum + ' (' + displayName + ')');
@@ -1513,7 +1520,7 @@ const generateClientConfig = async function (appData, newInstanceItem, wizardPar
 		.replace(new RegExp(escapeRegExp(CFG.FILE.client_def_key), 'g'), 'client_' + id + '.key')
 		.replace(new RegExp(escapeRegExp(CFG.FILE.client_def_tls2), 'g'), 'client_' + id + '.tls2.key')
 		.replace(CFG.CONF.dev_tun, CFG.CONF.dev_tun + String(instNum - 1))
-		.replace(CFG.CONF.openvpn_instance_status, 'openvpn.instance' + instNum + '.status');
+		.replace(CFG.CONF.openvpn_instance_status, 'openvpn.' + id + '.status');
 
 	if (displayName) {
 		config = config.replace(CFG.CONF.modern_vpn_client, CFG.CONF.modern_vpn_client + ' #' + instNum + ' (' + displayName + ')');
@@ -1545,6 +1552,119 @@ const generateClientConfig = async function (appData, newInstanceItem, wizardPar
 };
 
 /**
+ * Resolves the active key directory for a server or client instance (/etc/openvpn/<id>/keys/ or legacy /etc/openvpn/keys/)
+ */
+const getInstanceKeyDir = function (instance_id, confContent) {
+	const uciKeyDir = L.uci.get(CFG.CMD.openvpn, instance_id, 'keydir');
+	if (uciKeyDir) {
+		return uciKeyDir.endsWith('/') ? uciKeyDir : (uciKeyDir + '/');
+	}
+	if (confContent && confContent.indexOf('/etc/openvpn/' + instance_id + '/keys/') !== -1) {
+		return '/etc/openvpn/' + instance_id + '/keys/';
+	}
+	return CFG.FILE.dir_keys;
+};
+
+const getClientsRegistryPath = function (instance_id, keyDir) {
+	if (keyDir && keyDir !== CFG.FILE.dir_keys) {
+		return keyDir + 'clients.json';
+	}
+	return CFG.FILE.dir_cfg + instance_id + '.clients.json';
+};
+
+const getClientAssetPaths = function (instance_id, keyDir, cn) {
+	const base = (keyDir && keyDir !== CFG.FILE.dir_keys) ? (keyDir + 'clients/' + cn) : (CFG.FILE.dir_keys + 'clients_' + instance_id + '/' + cn);
+	return {
+		crt: base + '.crt',
+		key: base + '.key',
+		tls: base + '.tls2.key'
+	};
+};
+
+const formatShortDate = function (dateObj) {
+	if (!dateObj || isNaN(dateObj.getTime())) return '';
+	const p = function (n) { return (n < 10 ? '0' : '') + n; };
+	return p(dateObj.getDate()) + '.' + p(dateObj.getMonth() + 1) + '.' + dateObj.getFullYear();
+};
+
+const formatFullDate = function (dateObj) {
+	if (!dateObj || isNaN(dateObj.getTime())) return '';
+	const p = function (n) { return (n < 10 ? '0' : '') + n; };
+	return formatShortDate(dateObj) + ', ' + p(dateObj.getHours()) + ':' + p(dateObj.getMinutes()) + ':' + p(dateObj.getSeconds());
+};
+
+const loadClientRegistry = async function (instance_id, keyDir) {
+	try {
+		const raw = await secureReadFile(getClientsRegistryPath(instance_id, keyDir));
+		if (!raw || !raw.trim()) return [];
+		const parsed = JSON.parse(raw);
+		return Array.isArray(parsed) ? parsed : [];
+	} catch {
+		return [];
+	}
+};
+
+const saveClientRegistry = async function (instance_id, keyDir, list) {
+	await secureWriteFile(getClientsRegistryPath(instance_id, keyDir), JSON.stringify(list || [], null, 2) + '\n');
+};
+
+const extractCertExpiryDate = async function (certContent, instance_id, appData) {
+	try {
+		if (!certContent || !appData || !appData.keygenClass) return '-';
+		const tmpName = 'tmp_exp_' + instance_id + '.crt';
+		await secureWriteFile(CFG.FILE.dir_keys + tmpName, certContent.trim() + '\n');
+		const keyInfo = await appData.keygenClass.getKeyMeta(tmpName, luci_app_openvpn_plus);
+		await secureRemoveFile(CFG.FILE.dir_keys + tmpName);
+		if (keyInfo && keyInfo.metadata && keyInfo.metadata.expires) {
+			const parsed = new Date(keyInfo.metadata.expires);
+			if (!isNaN(parsed.getTime())) return formatShortDate(parsed);
+			return keyInfo.metadata.expires;
+		}
+	} catch {}
+	return '-';
+};
+
+const registerMobileClientForApp = async function (instance_id, keyDir, cn, pkiPayload, tlsPayload, appData) {
+	const paths = getClientAssetPaths(instance_id, keyDir, cn);
+	await Promise.all([
+		secureWriteFile(paths.crt, String(pkiPayload.cert || '').trim() + '\n'),
+		secureWriteFile(paths.key, String(pkiPayload.key || '').trim() + '\n'),
+		secureWriteFile(paths.tls, String(tlsPayload || '').trim() + '\n')
+	]);
+	const expiresAt = await extractCertExpiryDate(pkiPayload.cert, instance_id, appData);
+	const createdAt = formatFullDate(new Date());
+	const list = await loadClientRegistry(instance_id, keyDir);
+	const filtered = list.filter(function (item) {
+		return item && item.cn && item.cn.toLowerCase() !== cn.toLowerCase();
+	});
+	filtered.push({ cn: cn, createdAt: createdAt, expiresAt: expiresAt });
+	await saveClientRegistry(instance_id, keyDir, filtered);
+	document.dispatchEvent(new CustomEvent('ovpn-clients-updated', { detail: { instanceId: instance_id } }));
+	return { cn: cn, createdAt: createdAt, expiresAt: expiresAt };
+};
+
+const deleteMobileClients = async function (instance_id, keyDir, cnList) {
+	const targets = Array.isArray(cnList) ? cnList.map(function (c) { return String(c).toLowerCase(); }) : [];
+	if (targets.length === 0) return;
+	const list = await loadClientRegistry(instance_id, keyDir);
+	const remPromises = [];
+	const kept = [];
+	for (let i = 0; i < list.length; i++) {
+		const item = list[i];
+		if (!item || !item.cn) continue;
+		if (targets.indexOf(item.cn.toLowerCase()) !== -1) {
+			const p = getClientAssetPaths(instance_id, keyDir, item.cn);
+			remPromises.push(secureRemoveFile(p.crt), secureRemoveFile(p.key), secureRemoveFile(p.tls));
+		} else {
+			kept.push(item);
+		}
+	}
+	await Promise.all(remPromises);
+	await saveClientRegistry(instance_id, keyDir, kept);
+	document.dispatchEvent(new CustomEvent('ovpn-clients-updated', { detail: { instanceId: instance_id } }));
+};
+
+/**
  * Compiles the final standalone .ovpn profile text with embedded keys
  */
 const compileOvpnProfileText = async function (cname, targetHost, targetPort, proto, cryptoAssets, appData, instNum, isSiteToSite, backup) {
@@ -1569,7 +1689,8 @@ const compileOvpnProfileText = async function (cname, targetHost, targetPort, pr
 			ovpn += '<tls-crypt-v2>\n' + cryptoAssets.tlsCrypt.trim() + '\n</tls-crypt-v2>\n\n';
 		}
 		const instance_id = getInstanceIdFromNumber(appData.instances, instNum);
-		let dh = await secureReadFile(CFG.FILE.dir_keys + 'dh_' + instance_id + '.pem');
+		const activeKeyDir = getInstanceKeyDir(instance_id, cryptoAssets.conf || '');
+		let dh = await secureReadFile(activeKeyDir + 'dh_' + instance_id + '.pem');
 		if (dh) {
 			dh = dh.trim();
 			if (dh.length > 0) {
@@ -1677,18 +1798,23 @@ newInstanceItem.confContent = extConf || '';
 return [extConf];
 }
 
-// Push all tasks into an array to fire them simultaneously
+	const targetKeyDir = (wizardParams && wizardParams.keyDir) ? wizardParams.keyDir : (newInstanceItem.keyDir || getInstanceKeyDir(id, newInstanceItem.confContent));
+	if (isServer && targetKeyDir !== CFG.FILE.dir_keys) {
+		await luci_app_openvpn_plus(['mkdirserver', id]);
+	}
+
+	// Push all tasks into an array to fire them simultaneously
 	const filePromises = [
 		initFile(CFG.FILE.dir_cfg + id + '.conf', null, newInstanceItem, appData, wizardParams),
-		initFile(CFG.FILE.dir_keys + 'ca_' + id + '.crt', CFG.FILE.dir_keys + CFG.FILE.ca_def_crt, newInstanceItem, appData, wizardParams),
-		initFile(CFG.FILE.dir_keys + rolePrefix + id + '.crt', CFG.FILE.dir_keys + def_crt, newInstanceItem, appData, wizardParams),
-		initFile(CFG.FILE.dir_keys + rolePrefix + id + '.key', CFG.FILE.dir_keys + def_key, newInstanceItem, appData, wizardParams),
-		initFile(CFG.FILE.dir_keys + rolePrefix + id + '.tls2.key', CFG.FILE.dir_keys + def_tls, newInstanceItem, appData, wizardParams)
+		initFile(targetKeyDir + 'ca_' + id + '.crt', CFG.FILE.dir_keys + CFG.FILE.ca_def_crt, newInstanceItem, appData, wizardParams),
+		initFile(targetKeyDir + rolePrefix + id + '.crt', CFG.FILE.dir_keys + def_crt, newInstanceItem, appData, wizardParams),
+		initFile(targetKeyDir + rolePrefix + id + '.key', CFG.FILE.dir_keys + def_key, newInstanceItem, appData, wizardParams),
+		initFile(targetKeyDir + rolePrefix + id + '.tls2.key', CFG.FILE.dir_keys + def_tls, newInstanceItem, appData, wizardParams)
 	];
 
 	if (isServer) {
 		filePromises.push(
-			initFile(CFG.FILE.dir_keys + 'dh_' + id + '.pem', CFG.FILE.dir_keys + CFG.FILE.dh_def_pem, newInstanceItem, appData, wizardParams)
+			initFile(targetKeyDir + 'dh_' + id + '.pem', CFG.FILE.dir_keys + CFG.FILE.dh_def_pem, newInstanceItem, appData, wizardParams)
 		);
 	}
 
@@ -1797,6 +1923,7 @@ const loadInstanceData = async function (appData) {
 				instNum: instNum,
 				devName: devName,
 				role: role,
+				keyDir: getInstanceKeyDir(id, ''),
 				connectedClients: []
 			});
 
@@ -2692,13 +2819,30 @@ const SERVER_FILES_TEMPLATE = {
 /**
  * Opens a simplified modal for mobile apps clients with a dynamic targetCnName input field and triggers asynchronous client cryptographic generation.
  */
-const openMobileExportModal = function (instance_id, nextId, serverAssets, finalHost, triggerStandardExportFlow, appData, displayId) {
+const openMobileExportModal = function (instance_id, nextId, serverAssets, finalHost, triggerStandardExportFlow, appData, displayId, keyDir, clientsList, forceCreateMode) {
+	const existingClients = Array.isArray(clientsList) ? clientsList : [];
+	const activeKeyDir = keyDir || getInstanceKeyDir(instance_id, serverAssets.conf);
 
-	// Create a dropdown to select between creating a client or backing up the server
 	const selectDropdown = E('select', { 'class': 'cbi-input-select', 'style': 'width:100%; font-weight:bold; margin-top:10px; margin-bottom:5px;' });
+	existingClients.forEach(function (item) {
+		if (!item || !item.cn) return;
+		const expInfo = item.expiresAt ? (' (' + _('exp') + ': ' + item.expiresAt + ')') : '';
+		selectDropdown.appendChild(E('option', { 'value': 'existing:' + item.cn }, [ICON.MOBILE + ' ' + item.cn + expInfo]));
+	});
 	selectDropdown.appendChild(E('option', { 'value': 'create_new_client' }, [ICON.PLUS + ' ' + TXT.KEY.create_key_new_mobile]));
+	if (existingClients.length > 0) {
+		selectDropdown.appendChild(E('option', { 'value': 'delete_existing_clients' }, [ICON.MINUS + ' ' + _('Delete issued client(s)...')]));
+	}
 	selectDropdown.appendChild(E('option', { 'disabled': true }, ['- - -']));
 	selectDropdown.appendChild(E('option', { 'value': 'backup_server_profile' }, [ICON.BACKUP + TXT.MSG.backup_server_profile + ': ' + displayId]));
+
+	if (forceCreateMode === true || existingClients.length === 0) {
+		selectDropdown.value = 'create_new_client';
+	}
+
+	const existingInfoBox = E('div', {
+		'style': 'display:none; margin-top:8px; padding:10px 12px; border-radius:4px; border-left:4px solid var(--primary-color-high, #1976d2); background:color-mix(in srgb, var(--primary-color-high, #1976d2) 8%, transparent); font-size:12px; line-height:1.6;'
+	});
 
 	const cnInput = E('input', {
 		'type': 'text',
@@ -2706,21 +2850,32 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 		'style': 'width:100%; font-weight:bold;',
 		'placeholder': TXT.MSG.placeholder_cn_mobile
 	});
+	const dupErrorBox = E('div', {
+		'style': 'display:none; margin-top:8px; padding:8px 10px; border-radius:4px; border-left:4px solid var(--error-color-high, #f62b12); background:color-mix(in srgb, var(--error-color-high, #f62b12) 12%, transparent); font-size:12px; font-weight:bold;'
+	});
 	cnInput.addEventListener('input', function () {
 		cnInput.classList.remove('cbi-input-invalid');
+		dupErrorBox.style.display = 'none';
 	});
 
-	// Hide or show both the label and the text input field based on selection
-	selectDropdown.addEventListener('change', function () {
-		const descNode = document.getElementById('mobile-description-node');
-		if (selectDropdown.value === 'backup_server_profile') {
-			cnInput.style.display = 'none';
-			cnInput.classList.remove('cbi-input-invalid');
-			if (descNode) { descNode.style.display = 'none'; }
-		} else {
-			cnInput.style.display = 'block';
-			if (descNode) { descNode.style.display = 'block'; }
-		}
+	const deleteChecklistBox = E('div', {
+		'style': 'display:none; margin-top:10px; padding:12px; background:var(--background-color-medium, #f4f4f5); border:1px dashed var(--border-color-medium, #cbd5e1); border-radius:4px;'
+	}, [
+		E('strong', { 'style': 'display:block; margin-bottom:8px; font-size:12px; color:var(--error-color-high, #f62b12);' }, TXT.MSG.select_clients_to_remove)
+	]);
+	const delCheckboxes = [];
+	existingClients.forEach(function (item) {
+		if (!item || !item.cn) return;
+		const cbId = 'del_mob_' + item.cn.replace(/[^a-zA-Z0-9]/g, '_');
+		const cb = E('input', { 'type': 'checkbox', 'id': cbId, 'value': item.cn, 'style': 'width:16px; height:16px; margin:0; cursor:pointer;' });
+		cb.addEventListener('change', function () {
+			modalConfirmBtn.disabled = !delCheckboxes.some(function (x) { return x.checked; });
+		});
+		delCheckboxes.push(cb);
+		deleteChecklistBox.appendChild(E('label', {
+			'for': cbId,
+			'style': 'display:flex; align-items:center; gap:8px; margin-bottom:6px; cursor:pointer; font-weight:bold;'
+		}, [cb, E('span', { 'style': 'font-family:monospace;' }, [ICON.MOBILE + ' ' + item.cn])]));
 	});
 
 	const modalConfirmBtn = E('button', { 'class': 'cbi-button cbi-button-action important' }, [TXT.BTN.next + ' ' + ICON.ARROW]);
@@ -2730,6 +2885,49 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 		'style': 'width:100%; max-width:100%; resize:none; font-family:monospace; font-size:11px; display:none; background:#18181b; color:#4ade80; padding:10px; margin-top:12px;',
 		'rows': '8', 'readonly': 'readonly'
 	});
+
+	const syncModeUi = function () {
+		const val = selectDropdown.value;
+		const descNode = document.getElementById('mobile-description-node');
+		dupErrorBox.style.display = 'none';
+		cnInput.classList.remove('cbi-input-invalid');
+		modalConfirmBtn.disabled = false;
+
+		if (val.indexOf('existing:') === 0) {
+			const targetCn = val.substring(9);
+			const meta = existingClients.find(function (x) { return x && x.cn === targetCn; }) || {};
+			cnInput.style.display = 'none';
+			deleteChecklistBox.style.display = 'none';
+			if (descNode) descNode.style.display = 'none';
+			existingInfoBox.innerHTML = '<strong>' + ICON.MOBILE + ' ' + targetCn + '</strong><br/>' +
+				_('Issued: ') + (meta.createdAt || '-') + '   |   ' + _('Expires: ') + (meta.expiresAt || '-') + '<br/>' +
+				'<small>' + _('Will re-export .ovpn and QR code using the existing saved certificate and keys.') + '</small>';
+			existingInfoBox.style.display = 'block';
+			modalConfirmBtn.textContent = TXT.INFO.export_profile + '\u00A0\u00A0' + ICON.DOWNLOAD;
+		} else if (val === 'delete_existing_clients') {
+			cnInput.style.display = 'none';
+			existingInfoBox.style.display = 'none';
+			if (descNode) descNode.style.display = 'none';
+			deleteChecklistBox.style.display = 'block';
+			modalConfirmBtn.textContent = ICON.REMOVE + TXT.INFO.delete;
+			modalConfirmBtn.disabled = !delCheckboxes.some(function (x) { return x.checked; });
+		} else if (val === 'backup_server_profile') {
+			cnInput.style.display = 'none';
+			existingInfoBox.style.display = 'none';
+			deleteChecklistBox.style.display = 'none';
+			if (descNode) descNode.style.display = 'none';
+			modalConfirmBtn.textContent = TXT.BTN.next + ' ' + ICON.ARROW;
+		} else {
+			existingInfoBox.style.display = 'none';
+			deleteChecklistBox.style.display = 'none';
+			cnInput.style.display = 'block';
+			if (descNode) descNode.style.display = 'block';
+			modalConfirmBtn.textContent = TXT.BTN.next + ' ' + ICON.ARROW;
+		}
+	};
+
+	selectDropdown.addEventListener('change', syncModeUi);
+
 	let forgedAssetsBundle = null;
 	let finalizedCnName = '';
 	let saveApplyOpenVPN = false;
@@ -2747,7 +2945,10 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 				]),
 				E('div', { 'class': 'cbi-value', 'style': 'border:none; padding:0;' }, [
 					E('div', { 'class': 'cbi-value-field', 'style': 'width:100%; margin:0; padding:0;' }, [
+						existingInfoBox,
 						cnInput,
+						dupErrorBox,
+						deleteChecklistBox,
 						statusFeedbackNode
 					])
 				]),
@@ -2757,16 +2958,51 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 			])
 		])
 	]);
+	syncModeUi();
 	modalCancelBtn.addEventListener('click', L.ui.hideModal);
 
-	modalConfirmBtn.addEventListener('click', function (ev) {
+	modalConfirmBtn.addEventListener('click', async function (ev) {
 		ev.preventDefault();
 
-		// Check if the user selected the backup option
 		if (selectDropdown.value === 'backup_server_profile') {
 			L.ui.hideModal();
-			// Trigger the standard export function to build and download the .ovpn file
 			triggerStandardExportFlow(serverAssets, displayId, saveApplyOpenVPN, true);
+			return;
+		}
+
+		if (selectDropdown.value === 'delete_existing_clients') {
+			const toDelete = delCheckboxes.filter(function (c) { return c.checked; }).map(function (c) { return c.value; });
+			if (toDelete.length === 0) return;
+			modalConfirmBtn.disabled = true;
+			await deleteMobileClients(instance_id, activeKeyDir, toDelete);
+			L.ui.hideModal();
+			return;
+		}
+
+		if (selectDropdown.value.indexOf('existing:') === 0) {
+			const targetCn = selectDropdown.value.substring(9);
+			modalConfirmBtn.disabled = true;
+			const paths = getClientAssetPaths(instance_id, activeKeyDir, targetCn);
+			const [cCrt, cKey, cTls] = await Promise.all([
+				secureReadFile(paths.crt),
+				secureReadFile(paths.key),
+				secureReadFile(paths.tls)
+			]);
+			if (!cCrt || !cKey || !cTls) {
+				modalConfirmBtn.disabled = false;
+				dupErrorBox.textContent = ICON.ERROR + _('Saved certificate or keys for this client are missing on disk.');
+				dupErrorBox.style.display = 'block';
+				return;
+			}
+			const existingBundle = Object.assign({}, SERVER_FILES_TEMPLATE, {
+				conf: serverAssets.conf,
+				ca: serverAssets.ca,
+				cert: cCrt,
+				key: cKey,
+				tlsCrypt: cTls
+			});
+			L.ui.hideModal();
+			triggerStandardExportFlow(existingBundle, targetCn, false, false);
 			return;
 		}
 
@@ -2775,19 +3011,30 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 			triggerStandardExportFlow(forgedAssetsBundle, finalizedCnName, saveApplyOpenVPN, false);
 			return;
 		}
+
 		cnInput.classList.remove('cbi-input-invalid');
+		dupErrorBox.style.display = 'none';
 		const rawCn = sanitizeInputLine(cnInput.value);
 		const cleanCn = appData.wizardClass.getValidCommonName(rawCn);
 		if (!rawCn || !cleanCn) {
 			cnInput.classList.add('cbi-input-invalid');
 			return;
 		}
+		const isDup = existingClients.some(function (x) { return x && x.cn && x.cn.toLowerCase() === cleanCn.toLowerCase(); });
+		if (isDup) {
+			cnInput.classList.add('cbi-input-invalid');
+			dupErrorBox.textContent = ICON.ERROR + _('Client with name "') + cleanCn + _('" already exists. Select it from the list above to re-export or delete it first.');
+			dupErrorBox.style.display = 'block';
+			return;
+		}
+
 		finalizedCnName = cleanCn;
 		const descNode = document.getElementById('mobile-description-node');
 		if (descNode) { descNode.style.display = 'none'; }
 
 		selectDropdown.style.display = 'none';
 		cnInput.style.display = 'none';
+		dupErrorBox.style.display = 'none';
 		modalConfirmBtn.disabled = true;
 		modalConfirmBtn.textContent = ICON.LOADING + ' ' + TXT.BTN.processing;
 		modalCancelBtn.style.display = 'none';
@@ -2805,7 +3052,7 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 			statusFeedbackNode.value += '\n' + TXT.KEY.log_crt_completed_tls_client_keygen;
 
 			// Step 2: Directly chain the asymmetric client tls generation
-			appData.keygenClass.executeAsynchronousKeyGen(nextId, appData.keygenClass.KEYTYPE.client_tls2, 'none', '0', finalizedCnName, '', statusFeedbackNode, secureFileCallbacks, function (tlsSuccess, nullData, tlsPayload) {
+			appData.keygenClass.executeAsynchronousKeyGen(nextId, appData.keygenClass.KEYTYPE.client_tls2, 'none', '0', finalizedCnName, '', statusFeedbackNode, secureFileCallbacks, async function (tlsSuccess, nullData, tlsPayload) {
 				if (!tlsSuccess || !tlsPayload) {
 					modalCancelBtn.style.display = 'inline-block';
 					modalConfirmBtn.disabled = false;
@@ -2813,6 +3060,8 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 					statusFeedbackNode.value += '\n' + ICON.ERROR + TXT.ERROR.tls_client_keygen_failed;
 					return;
 				}
+
+				await registerMobileClientForApp(instance_id, activeKeyDir, finalizedCnName, pkiPayload, tlsPayload, appData);
 
 				// Pack all 5 crypto components cleanly into the finalized delivery bundle
 				forgedAssetsBundle = Object.assign({}, SERVER_FILES_TEMPLATE, {
@@ -3395,11 +3644,12 @@ const openSiteToSiteExportModal = function (instance_id, nextId, serverAssets, a
 /**
  * Exporter for OpenVPN profiles with embedded client crypto data
  */
-const downloadClientOvpnProfile = async function (instance_id, instObj, customUciName, appData, directBackup) {
+const downloadClientOvpnProfile = async function (instance_id, instObj, customUciName, appData, directBackup, options) {
 	const nextId = instance_id;
 	const displayId = customUciName || instance_id;
 	const currentRole = instObj.role || OPENVPN.ROLE.SERVER;
 	const rolePrefix = currentRole + '_';
+	const opts = options || {};
 
 	// Note: Profile will be compiled in: triggerStandardExportFlow -> setupQrBoxEvents -> compileOvpnProfileText
 
@@ -3414,14 +3664,17 @@ const downloadClientOvpnProfile = async function (instance_id, instObj, customUc
 			}
 		};
 
-		// Read all 5 crypto files simultaneously in parallel
-		const rawFilesArray = await Promise.all([
-			readSafe(CFG.FILE.dir_cfg + nextId + '.conf'),
-			readSafe(CFG.FILE.dir_keys + 'ca_' + nextId + '.crt'),
-			readSafe(CFG.FILE.dir_keys + rolePrefix + nextId + '.crt'),
-			readSafe(CFG.FILE.dir_keys + rolePrefix + nextId + '.key'),
-			readSafe(CFG.FILE.dir_keys + rolePrefix + nextId + '.tls2.key')
+		const confRaw = await readSafe(CFG.FILE.dir_cfg + nextId + '.conf');
+		const keyDir = getInstanceKeyDir(nextId, confRaw);
+
+		// Read all 4 key files simultaneously in parallel
+		const keyFilesArray = await Promise.all([
+			readSafe(keyDir + 'ca_' + nextId + '.crt'),
+			readSafe(keyDir + rolePrefix + nextId + '.crt'),
+			readSafe(keyDir + rolePrefix + nextId + '.key'),
+			readSafe(keyDir + rolePrefix + nextId + '.tls2.key')
 		]);
+		const rawFilesArray = [confRaw].concat(keyFilesArray);
 
 		// Validate that we actually have the configuration and the required keys
 		if (!rawFilesArray || rawFilesArray.length < 5 || !rawFilesArray[0]) {
@@ -3508,9 +3761,33 @@ const downloadClientOvpnProfile = async function (instance_id, instObj, customUc
 			return;
 		}
 
-		// If it is a standard mobile server, open the Mobile Export modal to generate unique client_pki keys first
+		// Direct re-export for a specific pre-issued mobile client
+		if (!isSiteToSite && opts.preselectClientCn) {
+			const paths = getClientAssetPaths(instance_id, keyDir, opts.preselectClientCn);
+			const [cCrt, cKey, cTls] = await Promise.all([
+				readSafe(paths.crt),
+				readSafe(paths.key),
+				readSafe(paths.tls)
+			]);
+			if (!cCrt || !cKey || !cTls) {
+				L.ui.addNotification(null, E('p', {}, TXT.ERROR.config_key_missing), 'error');
+				return;
+			}
+			const bundle = Object.assign({}, SERVER_FILES_TEMPLATE, {
+				conf: serverAssets.conf,
+				ca: serverAssets.ca,
+				cert: cCrt,
+				key: cKey,
+				tlsCrypt: cTls
+			});
+			triggerStandardExportFlow(bundle, opts.preselectClientCn, false, false);
+			return;
+		}
+
+		// If it is a standard mobile server, open the Mobile Export modal
 		if (!isSiteToSite) {
-			openMobileExportModal(instance_id, nextId, serverAssets, finalHost, triggerStandardExportFlow, appData, displayId);
+			const clientsList = await loadClientRegistry(instance_id, keyDir);
+			openMobileExportModal(instance_id, nextId, serverAssets, finalHost, triggerStandardExportFlow, appData, displayId, keyDir, clientsList, Boolean(opts.forceCreateMode));
 			return;
 		}
 
@@ -3957,8 +4234,9 @@ const getNextInstanceNumber = function (appData) {
 /**
  * Renders the control row with Show, Download, and Upload buttons for the key files
  */
-const renderKeyButtons = function (label, filename, instance_id, displayId, default_key, role, appData, last_button) {
-	const randId = 'file_' + filename.replace(/\./g, '_');
+const renderKeyButtons = function (label, filename, instance_id, displayId, default_key, role, appData, last_button, keyDir) {
+	const activeKeyDir = keyDir || CFG.FILE.dir_keys;
+	const randId = 'file_' + instance_id + '_' + filename.replace(/\./g, '_');
 	const fileInput = E('input', { 'type': 'file', 'id': randId, 'style': 'display:none;' });
 
 	const showBtn = E('button', {
@@ -3987,9 +4265,9 @@ const renderKeyButtons = function (label, filename, instance_id, displayId, defa
 		uploadBtn.classList.add('disabled');
 		statusMsg.textContent = TXT.BTN.saving;
 		statusMsg.className = 'text-warning';
-		const realPath = CFG.FILE.dir_keys + filename;
+		const realPath = activeKeyDir + filename;
 		const tmpFilename = filename + '.tmp';
-		const tmpPath = CFG.FILE.dir_keys + tmpFilename;
+		const tmpPath = activeKeyDir + tmpFilename;
 
 		const reader = new FileReader();
 		reader.onload = async function (e) {
@@ -4001,7 +4279,7 @@ const renderKeyButtons = function (label, filename, instance_id, displayId, defa
 				await secureWriteFile(tmpPath, sanitizedResult);
 
 				// Step 2: Validate cryptographic metadata
-				const rawMeta = await luci_app_openvpn_plus([CFG.LIBEXEC.keymeta, tmpFilename]);
+				const rawMeta = await luci_app_openvpn_plus([CFG.LIBEXEC.keymeta, tmpFilename, instance_id]);
 
 				// Check for syntax errors or corrupted format
 				if (rawMeta.length === 0 || rawMeta.indexOf('ERROR') !== -1) {
@@ -4094,7 +4372,7 @@ const renderKeyButtons = function (label, filename, instance_id, displayId, defa
 	// show key file
 	showBtn.addEventListener('click', function (ev) {
 		ev.preventDefault();
-		appData.keygenClass.openKeyEditorModal(filename, instance_id, displayId, role, appData, uciSaveApplyRestart, secureFileCallbacks);
+		appData.keygenClass.openKeyEditorModal(filename, instance_id, displayId, role, appData, uciSaveApplyRestart, secureFileCallbacks, activeKeyDir);
 	});
 
 	// download key file
@@ -4102,7 +4380,7 @@ const renderKeyButtons = function (label, filename, instance_id, displayId, defa
 		ev.preventDefault();
 
 		// 1. Fetch the file content natively via ubus RPC
-		const content = await secureReadFile(CFG.FILE.dir_keys + filename);
+		const content = await secureReadFile(activeKeyDir + filename);
 
 		// 2. If the file is missing or empty (returns null or empty string)
 		if (!content) {
@@ -4283,7 +4561,8 @@ const handleInstanceDeletion = function (instance_id, displayId, delBtn, dNotice
 /**
  * Shows the collapsible box containing all cryptographic key files, keeping control buttons always visible.
  */
-const renderKeysBox = function (instance_id, displayId, role, ovpnProfileBtn, keygenBackupBtn, appData) {
+const renderKeysBox = function (instance_id, displayId, role, ovpnProfileBtn, keygenBackupBtn, appData, keyDir) {
+	const activeKeyDir = keyDir || CFG.FILE.dir_keys;
 	const isServer = (role === OPENVPN.ROLE.SERVER);
 	const certLabel = isServer ? TXT.KEY.server_crt : TXT.KEY.client_crt;
 	const keyLabel = isServer ? TXT.KEY.server_key : TXT.KEY.client_key;
@@ -4297,11 +4576,11 @@ const renderKeysBox = function (instance_id, displayId, role, ovpnProfileBtn, ke
 	const keysContentContainer = E('div', {
 		'style': 'margin-bottom:10px; display:none;'
 	}, [
-		renderKeyButtons(ICON.POINT + TXT.KEY.ca + ' (ca_' + instance_id + '.crt)', 'ca_' + instance_id + '.crt', instance_id, displayId, CFG.FILE.ca_def_crt, role, appData, false),
-		renderKeyButtons(ICON.POINT + certLabel + ' (' + rolePrefix + instance_id + '.crt)', rolePrefix + instance_id + '.crt', instance_id, displayId, def_crt, role, appData, false),
-		renderKeyButtons(ICON.POINT + keyLabel + ' (' + rolePrefix + instance_id + '.key)', rolePrefix + instance_id + '.key', instance_id, displayId, def_key, role, appData, false),
-		(role === OPENVPN.ROLE.SERVER) ? renderKeyButtons(ICON.POINT + TXT.KEY.dh + ' (dh_' + instance_id + '.pem)', 'dh_' + instance_id + '.pem', instance_id, displayId, CFG.FILE.dh_def_pem, role, appData, false) : '',
-		renderKeyButtons(ICON.POINT + tlsLabel + ' (' + rolePrefix + instance_id + '.tls2.key)', rolePrefix + instance_id + '.tls2.key', instance_id, displayId, def_tls, role, appData, true),
+		renderKeyButtons(ICON.POINT + TXT.KEY.ca + ' (ca_' + instance_id + '.crt)', 'ca_' + instance_id + '.crt', instance_id, displayId, CFG.FILE.ca_def_crt, role, appData, false, activeKeyDir),
+		renderKeyButtons(ICON.POINT + certLabel + ' (' + rolePrefix + instance_id + '.crt)', rolePrefix + instance_id + '.crt', instance_id, displayId, def_crt, role, appData, false, activeKeyDir),
+		renderKeyButtons(ICON.POINT + keyLabel + ' (' + rolePrefix + instance_id + '.key)', rolePrefix + instance_id + '.key', instance_id, displayId, def_key, role, appData, false, activeKeyDir),
+		(role === OPENVPN.ROLE.SERVER) ? renderKeyButtons(ICON.POINT + TXT.KEY.dh + ' (dh_' + instance_id + '.pem)', 'dh_' + instance_id + '.pem', instance_id, displayId, CFG.FILE.dh_def_pem, role, appData, false, activeKeyDir) : '',
+		renderKeyButtons(ICON.POINT + tlsLabel + ' (' + rolePrefix + instance_id + '.tls2.key)', rolePrefix + instance_id + '.tls2.key', instance_id, displayId, def_tls, role, appData, true, activeKeyDir),
 	]);
 
 	// Generate the compact inline summary string for the collapsed state
@@ -4551,6 +4830,110 @@ const renderPortAlertBox = function (instObj, role, appData) {
 /**
  * Renders the configuration box for a single OpenVPN instance
  */
+const renderIssuedClientsBox = function (instance_id, instObj, displayId, keyDir, appData) {
+	const contentContainer = E('div', { 'style': 'display:none; margin-top:8px;' });
+	const summaryLine = E('div', {
+		'style': 'width:100%; display:block; font-size:11px; font-family:var(--font-monospace, monospace); color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff); padding:4px 5px; margin-bottom:6px; white-space:normal; word-break:break-all;'
+	}, ICON.POINT + _('Loading issued clients...'));
+	const toggleArrow = E('span', { 'style': 'margin-right:8px; font-size:11px; cursor:pointer; user-select:none;' }, '▶ ');
+	const legendTitleText = E('span', {}, _('Issued Clients (0)'));
+
+	const addNewBtn = E('button', {
+		'class': 'btn cbi-button cbi-button-add',
+		'style': 'margin-top:8px; font-weight:bold;'
+	}, ICON.PLUS + _('Issue New Client'));
+	addNewBtn.addEventListener('click', function (ev) {
+		ev.preventDefault();
+		downloadClientOvpnProfile(instance_id, instObj, displayId, appData, false, { forceCreateMode: true });
+	});
+
+	const reloadTable = async function () {
+		const list = await loadClientRegistry(instance_id, keyDir);
+		legendTitleText.textContent = _('Issued Clients (') + list.length + ')';
+		contentContainer.innerHTML = '';
+
+		if (list.length === 0) {
+			summaryLine.textContent = ICON.POINT + _('No mobile clients issued yet.');
+			contentContainer.appendChild(E('div', { 'style': 'font-style:italic; font-size:12px; padding:6px 0; color:var(--text-color-medium, #71717a);' }, _('No clients issued yet. Click "Issue New Client" below.')));
+			contentContainer.appendChild(addNewBtn);
+			return;
+		}
+
+		summaryLine.textContent = list.map(function (c) {
+			return ICON.POINT + c.cn + (c.expiresAt ? ' (exp: ' + c.expiresAt + ')' : '');
+		}).join('  |  ');
+
+		const tbody = E('tbody');
+		list.forEach(function (item) {
+			const expBtn = E('button', { 'class': 'btn cbi-button cbi-button-positive', 'style': 'margin-right:6px;' }, ICON.DOWNLOAD + _('Export / QR'));
+			expBtn.addEventListener('click', function (ev) {
+				ev.preventDefault();
+				downloadClientOvpnProfile(instance_id, instObj, displayId, appData, false, { preselectClientCn: item.cn });
+			});
+
+			const delBtn = E('button', { 'class': 'btn cbi-button cbi-button-remove' }, ICON.REMOVE + TXT.INFO.delete);
+			delBtn.addEventListener('click', async function (ev) {
+				ev.preventDefault();
+				if (!window.confirm(_('Delete client "' ) + item.cn + _('"? Saved keys will be removed.'))) return;
+				delBtn.disabled = true;
+				await deleteMobileClients(instance_id, keyDir, [item.cn]);
+			});
+
+			tbody.appendChild(E('tr', { 'class': 'cbi-section-table-row' }, [
+				E('td', { 'style': 'font-family:monospace; font-weight:bold;' }, [ICON.MOBILE + ' ' + item.cn]),
+				E('td', { 'style': 'font-family:monospace; font-size:12px;' }, item.createdAt || '-'),
+				E('td', { 'style': 'font-family:monospace; font-size:12px;' }, item.expiresAt || '-'),
+				E('td', { 'style': 'text-align:right; white-space:nowrap;' }, [expBtn, delBtn])
+			]));
+		});
+
+		contentContainer.appendChild(E('table', { 'class': 'table cbi-section-table', 'style': 'width:100%; margin-bottom:6px;' }, [
+			E('thead', {}, [
+				E('tr', { 'class': 'cbi-section-table-titles' }, [
+					E('th', { 'class': 'cbi-section-table-cell' }, _('Client (CN)')),
+					E('th', { 'class': 'cbi-section-table-cell' }, _('Issued')),
+					E('th', { 'class': 'cbi-section-table-cell' }, _('Expires')),
+					E('th', { 'class': 'cbi-section-table-cell', 'style': 'text-align:right;' }, _('Actions'))
+				])
+			]),
+			tbody
+		]));
+		contentContainer.appendChild(addNewBtn);
+	};
+
+	const clickableLegend = E('legend', {
+		'style': 'font-weight:bold; font-size:13px; padding:0 8px; cursor:pointer; user-select:none;',
+		'click': function () {
+			const isHidden = (contentContainer.style.display === 'none');
+			if (isHidden) {
+				contentContainer.style.display = 'block';
+				summaryLine.style.display = 'none';
+				toggleArrow.textContent = '▼ ';
+			} else {
+				contentContainer.style.display = 'none';
+				summaryLine.style.display = 'block';
+				toggleArrow.textContent = '▶ ';
+			}
+		}
+	}, [toggleArrow, ICON.MOBILE + ' ', legendTitleText]);
+
+	document.addEventListener('ovpn-clients-updated', function (ev) {
+		if (ev && ev.detail && ev.detail.instanceId === instance_id) {
+			reloadTable();
+		}
+	});
+
+	reloadTable();
+
+	return E('fieldset', {
+		'class': 'cbi-section-fieldset',
+		'style': 'margin-bottom:20px; padding:15px; border:1px solid var(--border-color-medium, #cbd5e1); border-radius:4px; background:transparent;'
+	}, [
+		clickableLegend,
+		E('div', { 'class': 'cbi-section-node', 'style': 'padding:0 5px;' }, [contentContainer, summaryLine])
+	]);
+};
+
 const renderInstanceBox = function (s, idx, appData) {
 	const instance_id = s['.name'];
 	let instObj = {};
@@ -4564,15 +4947,43 @@ const renderInstanceBox = function (s, idx, appData) {
 	}
 	const role = instObj.role || OPENVPN.ROLE.SERVER;
 	const confContent = instObj.confContent || '';
+	const keyDir = getInstanceKeyDir(instance_id, confContent);
 	const roleLabel = role.charAt(0).toUpperCase() + role.slice(1);
 	const instNum = appData.statusClass.getInstanceNumber(instance_id, idx + 1);
 	const customDisplayName = L.uci.get(CFG.CMD.openvpn, instance_id, 'displayname') || '';
 	const displayId = customDisplayName || (TXT.INFO.instance_x + instNum);
 	instObj.displayName = displayId;
 
-	const sectionHeadingText = customDisplayName
-		? customDisplayName + ' (' + roleLabel + ')'
-		: displayId + ' - ' + roleLabel;
+	const isEnabled = isInstanceEnabled(instance_id);
+	const isRunning = Boolean(instObj.isRunning);
+	const isServerRole = (role === OPENVPN.ROLE.SERVER);
+	const roleColor = isServerRole ? 'var(--primary-color-high, #1976d2)' : 'var(--success-color-high, #00ac59)';
+	let accentColor = roleColor;
+	let headerTint = 'color-mix(in srgb, ' + roleColor + ' 10%, var(--background-color-medium, #f4f4f5))';
+	let statusText = TXT.INFO.active;
+	let statusColor = 'var(--success-color-high, #00ac59)';
+
+	if (!isEnabled) {
+		accentColor = 'var(--text-color-medium, #94a3b8)';
+		headerTint = 'var(--background-color-medium, #f4f4f5)';
+		statusText = TXT.INFO.disabled;
+		statusColor = 'var(--text-color-medium, #71717a)';
+	} else if (!isRunning) {
+		accentColor = 'var(--error-color-high, #ef4444)';
+		headerTint = 'color-mix(in srgb, var(--error-color-high, #ef4444) 10%, var(--background-color-medium, #f4f4f5))';
+		statusText = TXT.INFO.error;
+		statusColor = 'var(--error-color-high, #ef4444)';
+	}
+
+	const roleBadgeNode = E('span', {
+		'style': 'display:inline-block; margin-left:10px; padding:2px 8px; border-radius:3px; font-size:11px; font-weight:bold; text-transform:uppercase; ' +
+			'background:color-mix(in srgb, ' + roleColor + ' 15%, transparent); color:' + roleColor + '; border:1px solid ' + roleColor + ';'
+	}, roleLabel);
+
+	const stateBadgeNode = E('span', {
+		'style': 'display:inline-block; margin-left:6px; padding:2px 8px; border-radius:3px; font-size:11px; font-weight:bold; ' +
+			'background:color-mix(in srgb, ' + statusColor + ' 14%, transparent); color:' + statusColor + '; border:1px solid ' + statusColor + ';'
+	}, statusText);
 
 	// Create the name text input field
 	const nameInput = E('input', {
@@ -4580,7 +4991,7 @@ const renderInstanceBox = function (s, idx, appData) {
 		'class': 'cbi-input-text',
 		'placeholder': TXT.INFO.instance_x + instNum,
 		'value': customDisplayName,
-		'style': 'width: 140px; margin-right: 15px; padding: 2px 6px; font-size: 12px; border-radius: 3px; border: 1px solid var(--border-color-medium, #cbd5e1);'
+		'style': 'width: 140px; margin-right: 12px; padding: 2px 6px; font-size: 12px; border-radius: 3px; border: 1px solid var(--border-color-medium, #cbd5e1);'
 	});
 
 	// Updates the instance display name when the user changes the input field value
@@ -4592,7 +5003,6 @@ const renderInstanceBox = function (s, idx, appData) {
 	});
 
 	// Create the activation checkbox flag
-	const isEnabled = isInstanceEnabled(instance_id);
 	const instanceCheckbox = E('input', {
 		'type': 'checkbox',
 		'id': 'cb_enabled_' + instance_id,
@@ -4629,7 +5039,7 @@ const renderInstanceBox = function (s, idx, appData) {
 		ev.preventDefault();
 		// keygen on server profiles and backup on client profiles
 		if (role === OPENVPN.ROLE.SERVER) {
-			appData.keygenClass.openKeyGenModal(instance_id, instObj.displayName, role, appData, uciSaveApplyRestart, secureFileCallbacks);
+			appData.keygenClass.openKeyGenModal(instance_id, instObj.displayName, role, appData, uciSaveApplyRestart, secureFileCallbacks, keyDir);
 		} else {
 			downloadClientOvpnProfile(instance_id, instObj, instObj.displayName, appData, true);
 		}
@@ -4679,17 +5089,52 @@ const renderInstanceBox = function (s, idx, appData) {
 		});
 	}
 
+	let floodGuardControl = '';
+	const isManualFw = (L.uci.get(CFG.CMD.openvpn, instance_id, 'manual_fw') === '1');
+	if (isServerRole && !isManualFw) {
+		const hasTlsCryptV2 = (/^\s*tls-crypt-v2\b/m.test(confContent) || confContent.indexOf('<tls-crypt-v2>') !== -1);
+		const isFgActive = appData.statusClass.parseFloodGuard(confContent);
+		const fgCheckbox = E('input', {
+			'type': 'checkbox',
+			'id': 'cb_floodguard_' + instance_id,
+			'style': 'margin-right: 5px; cursor: pointer; width: 15px; height: 15px; vertical-align: middle;',
+			'checked': isFgActive ? 'checked' : null,
+			'disabled': hasTlsCryptV2 ? null : 'disabled'
+		});
+		fgCheckbox.addEventListener('change', function (ev) {
+			let curText = sanitizeInputText(txtArea.value);
+			curText = curText.replace(/^[ \t]*# --- Flood Guard Filter ---\r?\n?/gm, '').replace(/^[ \t]*setenv\s+floodguard\s+\S+\r?\n?/gmi, '').trim();
+			if (ev.target.checked) {
+				curText += '\n\n# --- Flood Guard Filter ---\nsetenv floodguard on\n';
+			}
+			txtArea.value = curText + '\n';
+			const freshOriginalText = sectionRootNode.getAttribute('data-original-content') || '';
+			handleInstanceSave(instance_id, instObj, role, txtArea, saveBtn, cNotice, freshOriginalText, sectionRootNode, appData);
+		});
+		floodGuardControl = E('label', {
+			'for': 'cb_floodguard_' + instance_id,
+			'title': hasTlsCryptV2 ? TXT.FIREWALL.flood_guard_tooltip : _('Requires tls-crypt-v2 protection in server config.'),
+			'style': 'display: inline-flex; align-items: center; margin-right: 14px; font-size: 12px; font-weight: bold; cursor:' + (hasTlsCryptV2 ? 'pointer' : 'not-allowed') + '; opacity:' + (hasTlsCryptV2 ? '1' : '0.5') + ';'
+		}, [fgCheckbox, E('span', {}, ICON.SHIELD + TXT.FIREWALL.flood_guard)]);
+	}
+
+	const showIssuedClientsBox = (isServerRole && !instObj.serverSiteToSite && !isManualFw);
+
 	// Build the main frame section layout
 	const sectionRootNode = E('div', {
 		'class': 'cbi-section',
 		'id': 'modification_section_' + instance_id,
-		'style': 'margin:40px 0; border:1px solid var(--border-color-medium, #cbd5e1); border-radius:6px; background:transparent; overflow:hidden; position:relative;'
+		'style': 'margin:40px 0; border:1px solid var(--border-color-medium, #cbd5e1); border-left:5px solid ' + accentColor + '; border-radius:6px; background:transparent; overflow:hidden; position:relative;'
 	}, [
 		E('div', {
-			'style': 'display:flex; align-items:center; justify-content:space-between; background:var(--background-color-medium, #f4f4f5); border-bottom:1px solid var(--border-color-medium, #cbd5e1); padding:10px 20px; margin:0;'
+			'style': 'display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; background:' + headerTint + '; border-bottom:1px solid var(--border-color-medium, #cbd5e1); padding:10px 20px; margin:0;'
 		}, [
-			E('h3', { 'style': 'margin: 0; font-weight: bold; font-size: 16px; border: none; padding: 0;' }, sectionHeadingText),
-			E('div', { 'style': 'display: inline-flex; align-items: center;' }, [nameInput, checkboxContainer])
+			E('h3', { 'style': 'margin: 0; font-weight: bold; font-size: 16px; border: none; padding: 0; display:inline-flex; align-items:center; flex-wrap:wrap;' }, [
+				E('span', {}, displayId),
+				roleBadgeNode,
+				stateBadgeNode
+			]),
+			E('div', { 'style': 'display: inline-flex; align-items: center; flex-wrap:wrap;' }, [floodGuardControl, nameInput, checkboxContainer])
 		]),
 
 		// BODY WRAPPER: Implements a clean unified padding area exclusively for the lower configuration elements
@@ -4697,7 +5142,9 @@ const renderInstanceBox = function (s, idx, appData) {
 
 			renderPortAlertBox(instObj, role, appData),
 
-			((L.uci.get(CFG.CMD.openvpn, instance_id, 'manual_fw') === '1' && confContent.indexOf('<ca>') !== -1)) ? '' : renderKeysBox(instance_id, displayId, role, ovpnProfileBtn, keygenBackupBtn, appData),
+			((isManualFw && confContent.indexOf('<ca>') !== -1)) ? '' : renderKeysBox(instance_id, displayId, role, ovpnProfileBtn, keygenBackupBtn, appData, keyDir),
+
+			showIssuedClientsBox ? renderIssuedClientsBox(instance_id, instObj, displayId, keyDir, appData) : '',
 
 			renderConfigEditor(instance_id, txtArea, saveBtn),
 
@@ -4774,6 +5221,16 @@ L.uci.set(CFG.CMD.openvpn, newInstanceItem.id, 'displayname', wizardParams.displ
 if ((wizardParams) && (wizardParams.devName)) {
 L.uci.set(CFG.CMD.openvpn, newInstanceItem.id, 'devname', wizardParams.devName);
 }
+if ((wizardParams) && (wizardParams.keyDir)) {
+L.uci.set(CFG.CMD.openvpn, newInstanceItem.id, 'keydir', wizardParams.keyDir);
+} else if (newInstanceItem.keyDir && newInstanceItem.keyDir !== CFG.FILE.dir_keys) {
+L.uci.set(CFG.CMD.openvpn, newInstanceItem.id, 'keydir', newInstanceItem.keyDir);
+}
+if ((wizardParams) && (wizardParams.ccdDir)) {
+L.uci.set(CFG.CMD.openvpn, newInstanceItem.id, 'ccddir', wizardParams.ccdDir);
+} else if (newInstanceItem.ccdDir) {
+L.uci.set(CFG.CMD.openvpn, newInstanceItem.id, 'ccddir', newInstanceItem.ccdDir);
+}
 if ((wizardParams) && (wizardParams.fwMode === 'manual')) {
 L.uci.set(CFG.CMD.openvpn, newInstanceItem.id, 'manual_fw', '1');
 } else if ((wizardParams) && (wizardParams.fwMode === 'nat')) {
@@ -4812,11 +5269,19 @@ const addNewInstance = async function (roleType, appData, wizardParams, optional
 	const nextId = (wizardParams && wizardParams.customInstanceId) ? wizardParams.customInstanceId : (CFG.ID.instance + nextNum);
 const devName = appData.statusClass.getDevName(nextId, nextNum, true);
 const effectiveDevName = (wizardParams && wizardParams.devName) ? wizardParams.devName : devName;
+const nativeServerKeyDir = (roleType === OPENVPN.ROLE.SERVER && (!wizardParams || (!wizardParams.externalMode && !wizardParams.isServerBackup)))
+? ((wizardParams && wizardParams.keyDir) ? wizardParams.keyDir : ('/etc/openvpn/' + nextId + '/keys/'))
+: '';
+const nativeServerCcdDir = (roleType === OPENVPN.ROLE.SERVER && (!wizardParams || (!wizardParams.externalMode && !wizardParams.isServerBackup)))
+? ((wizardParams && wizardParams.ccdDir) ? wizardParams.ccdDir : ('/etc/openvpn/' + nextId + '/ccd'))
+: '';
 const newInstanceItem = Object.assign({}, appData.statusClass.INSTANCE_TEMPLATE, {
 id: nextId,
 instNum: nextNum,
 devName: effectiveDevName,
 role: roleType,
+keyDir: nativeServerKeyDir,
+ccdDir: nativeServerCcdDir,
 connectedClients: []
 });
 
@@ -4841,6 +5306,9 @@ openKeygenModal = true;
 			uciSaveApplyRestart: uciSaveApplyRestart,
 			createInstance: createInstance,
 			importBackupInstance: importBackupInstance,
+			registerMobileClient: function (instId, keyDir, cn, pkiPayload, tlsPayload) {
+				return registerMobileClientForApp(instId, keyDir, cn, pkiPayload, tlsPayload, appData);
+			}
 		});
 		appData.keygenClass.openAutomatedPostKeyGenModal(newInstanceItem, appData, wizardParams, callbacks, optionalShowBtnCancel);
 

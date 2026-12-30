@@ -210,7 +210,7 @@ const CRYPTO_TYPE = Object.freeze({
 /**
  * Reads, validates, and categorizes cryptographic files using a secure Enum mapper
  */
-const getKeyMeta = async function (keyfile, luci_app_openvpn_plus_callback) {
+const getKeyMeta = async function (keyfile, luci_app_openvpn_plus_callback, instance_id) {
 	const result = {
 		valid: false,
 		type: CRYPTO_TYPE.INVALID_KEY,
@@ -225,7 +225,8 @@ const getKeyMeta = async function (keyfile, luci_app_openvpn_plus_callback) {
 	}
 
 	// 2. Safely trigger the verified callback mechanism
-	let res = await luci_app_openvpn_plus_callback([CFG.LIBEXEC.keymeta, keyfile]);
+	const keymetaArgs = instance_id ? [CFG.LIBEXEC.keymeta, keyfile, instance_id] : [CFG.LIBEXEC.keymeta, keyfile];
+	let res = await luci_app_openvpn_plus_callback(keymetaArgs);
 
 	// Early escape if the backend fails or outputs errors
 	if (!res || res.length === 0) {
@@ -276,8 +277,9 @@ const getKeyMeta = async function (keyfile, luci_app_openvpn_plus_callback) {
 /**
  * Show simple key editor that verifies and displays key metadata.
  */
-const openKeyEditorModal = function (filename, instance_id, displayId, role, appData, uciSaveApplyRestartCallback, secureFileCallbacks) {
-	const absolutePath = CFG.FILE.dir_keys + filename;
+const openKeyEditorModal = function (filename, instance_id, displayId, role, appData, uciSaveApplyRestartCallback, secureFileCallbacks, customKeyDir) {
+	const activeKeyDir = customKeyDir || CFG.FILE.dir_keys;
+	const absolutePath = activeKeyDir + filename;
 	let hasSaved = false;
 
 	const modalKeyTextArea = E('textarea', {
@@ -400,7 +402,7 @@ const openKeyEditorModal = function (filename, instance_id, displayId, role, app
 		}
 
 		// 3. FIX: 'async function' allows using 'await' here flawlessly!
-		const keyInfo = await getKeyMeta(filename, secureFileCallbacks.luci_app_openvpn_plus);
+		const keyInfo = await getKeyMeta(filename, secureFileCallbacks.luci_app_openvpn_plus, instance_id);
 
 		// 4. Update the visual UI panel metrics
 		quickInfoBoxUpdate(keyInfo);
@@ -423,7 +425,7 @@ const openKeyEditorModal = function (filename, instance_id, displayId, role, app
 			await secureFileCallbacks.secureWriteFile(absolutePath, sanitizedKeyContent);
 
 			// 2. Re-validate key metadata using our smart callback engine
-			const keyInfo = await getKeyMeta(filename, secureFileCallbacks.luci_app_openvpn_plus);
+			const keyInfo = await getKeyMeta(filename, secureFileCallbacks.luci_app_openvpn_plus, instance_id);
 
 			// 3. Evaluate the cryptographic validation status
 			if (keyInfo.valid === false) {
@@ -716,19 +718,20 @@ const executeAsynchronousKeyGen = function (instance_id, active_mode, rawBitsSel
 /**
  * Commits raw cryptographic key components or single key assets sequentially to disk storage.
  */
-const saveKeysToDisk = function (instance_id, active_mode, pkiPayload, singlePayload, secureFileCallbacks) {
+const saveKeysToDisk = function (instance_id, active_mode, pkiPayload, singlePayload, secureFileCallbacks, customKeyDir) {
+	const activeKeyDir = customKeyDir || CFG.FILE.dir_keys;
 	if (active_mode === KEYTYPE.pki) {
 		if (!pkiPayload || !pkiPayload.ca || !pkiPayload.key || !pkiPayload.cert) {
 			return Promise.reject(new Error('Incomplete multi-stage PKI suite payload buffer contents.'));
 		}
 
 		// Write PKI certificates and keys sequentially to disk
-		return secureFileCallbacks.secureWriteFile(CFG.FILE.dir_keys + 'ca_' + instance_id + '.crt', pkiPayload.ca.trim() + '\n')
+		return secureFileCallbacks.secureWriteFile(activeKeyDir + 'ca_' + instance_id + '.crt', pkiPayload.ca.trim() + '\n')
 			.then(function () {
-				return secureFileCallbacks.secureWriteFile(CFG.FILE.dir_keys + 'server_' + instance_id + '.key', pkiPayload.key.trim() + '\n');
+				return secureFileCallbacks.secureWriteFile(activeKeyDir + 'server_' + instance_id + '.key', pkiPayload.key.trim() + '\n');
 			})
 			.then(function () {
-				return secureFileCallbacks.secureWriteFile(CFG.FILE.dir_keys + 'server_' + instance_id + '.crt', pkiPayload.cert.trim() + '\n');
+				return secureFileCallbacks.secureWriteFile(activeKeyDir + 'server_' + instance_id + '.crt', pkiPayload.cert.trim() + '\n');
 			});
 	} else {
 		if (!singlePayload) {
@@ -745,7 +748,7 @@ const saveKeysToDisk = function (instance_id, active_mode, pkiPayload, singlePay
 			targetFile = 'client_' + instance_id + '.tls2.key';
 		}
 		if (targetFile) {
-			return secureFileCallbacks.secureWriteFile(CFG.FILE.dir_keys + targetFile, singlePayload.trim() + '\n');
+			return secureFileCallbacks.secureWriteFile(activeKeyDir + targetFile, singlePayload.trim() + '\n');
 		} else {
 			return Promise.reject(new Error('Unknown keytype.'));
 		}
@@ -882,12 +885,44 @@ const openAutomatedPostKeyGenModal = async function (newInstanceItem, appData, w
 					closeBtn.className = 'cbi-button cbi-button-action important';
 					return;
 				}
+				const targetKeyDir = (wizardParams && wizardParams.keyDir) ? wizardParams.keyDir : CFG.FILE.dir_keys;
+				const initClients = (wizardParams && Array.isArray(wizardParams.initialClients)) ? wizardParams.initialClients : [];
 				Promise.all([
-					saveKeysToDisk(instance_id, KEYTYPE.pki, pkiData, null, callbacks.secureFileCallbacks),
-					saveKeysToDisk(instance_id, KEYTYPE.server_tls2, null, tlsData, callbacks.secureFileCallbacks)
-				]).then(function () {
+					saveKeysToDisk(instance_id, KEYTYPE.pki, pkiData, null, callbacks.secureFileCallbacks, targetKeyDir),
+					saveKeysToDisk(instance_id, KEYTYPE.server_tls2, null, tlsData, callbacks.secureFileCallbacks, targetKeyDir)
+				]).then(async function () {
 					progressTextArea.value += '\n' + ICON.SAVE + ' ' + TXT.KEY.pki_saved + '\n' + ICON.SAVE + ' ' + TXT.KEY.tls_key_saved;
 					progressTextArea.scrollTop = progressTextArea.scrollHeight;
+
+					if (initClients.length > 0 && typeof callbacks.registerMobileClient === 'function') {
+						for (let ci = 0; ci < initClients.length; ci++) {
+							const clientCn = initClients[ci];
+							progressTextArea.value += '\n\n--------------------------------------------------\n' + ICON.ARROW + ' Generating initial client (' + (ci + 1) + '/' + initClients.length + '): ' + clientCn + '\n';
+							progressTextArea.scrollTop = progressTextArea.scrollHeight;
+							const cPki = await new Promise(function (res) {
+								executeAsynchronousKeyGen(instance_id, KEYTYPE.client_pki, KEYTYPE.rsa2048_ec, KEYTYPE.y100, clientCn, '', progressTextArea, callbacks.secureFileCallbacks, function (ok, payload) {
+									res(ok ? payload : null);
+								}, 'append');
+							});
+							if (!cPki) {
+								progressTextArea.value += '\n' + ICON.ERROR + ' Failed PKI for initial client: ' + clientCn;
+								continue;
+							}
+							const cTls = await new Promise(function (res) {
+								executeAsynchronousKeyGen(instance_id, KEYTYPE.client_tls2, 'none', '0', clientCn, '', progressTextArea, callbacks.secureFileCallbacks, function (ok, _unused, tlsStr) {
+									res(ok ? tlsStr : null);
+								}, 'append');
+							});
+							if (!cTls) {
+								progressTextArea.value += '\n' + ICON.ERROR + ' Failed TLS2 for initial client: ' + clientCn;
+								continue;
+							}
+							await callbacks.registerMobileClient(instance_id, targetKeyDir, clientCn, cPki, cTls);
+							progressTextArea.value += '\n' + ICON.SUCCESS + ' Registered client: ' + clientCn + '\n';
+							progressTextArea.scrollTop = progressTextArea.scrollHeight;
+						}
+					}
+
 					closeBtn.disabled = false;
 					closeBtn.className = 'cbi-button cbi-button-action important';
 				}).catch(function (err) {
@@ -1038,7 +1073,7 @@ const createKeyGenUiElements = function (role, defaultName, appData) {
 /**
  * Connects all interactive timers, actions and file saving events
  */
-const setupKeyGenEvents = function (ui, instance_id, state, appData, uciSaveApplyRestartCallback, secureFileCallbacks) {
+const setupKeyGenEvents = function (ui, instance_id, state, appData, uciSaveApplyRestartCallback, secureFileCallbacks, customKeyDir) {
 	// Use ui.nodes.options to safely find the unique mode dropdown element layout
 	const modeSelect = (ui.nodes && ui.nodes.options) ? ui.nodes.options.querySelector('#' + CFG.ID.central_keygen_mode) : null;
 
@@ -1234,7 +1269,7 @@ const setupKeyGenEvents = function (ui, instance_id, state, appData, uciSaveAppl
 		ui.buttons.save.disabled = true;
 		ui.buttons.save.style.opacity = '0.5';
 
-		saveKeysToDisk(instance_id, state.mode, state.pkiData, state.singleData, secureFileCallbacks)
+		saveKeysToDisk(instance_id, state.mode, state.pkiData, state.singleData, secureFileCallbacks, customKeyDir)
 			.then(function () {
 				state.hasSaved = true;
 				state.isGenerated = false;
@@ -1311,7 +1346,7 @@ const setupKeyGenEvents = function (ui, instance_id, state, appData, uciSaveAppl
 /**
  * Opens the key generator window to create keys and certificates (Slim and Modular)
  */
-const openKeyGenModal = function (instance_id, displayId, role, appData, uciSaveApplyRestartCallback, secureFileCallbacks) {
+const openKeyGenModal = function (instance_id, displayId, role, appData, uciSaveApplyRestartCallback, secureFileCallbacks, customKeyDir) {
 	// Create the configuration elements and buttons using our sub-routines
 	const ui = createKeyGenUiElements(role, displayId, appData);
 
@@ -1325,7 +1360,7 @@ const openKeyGenModal = function (instance_id, displayId, role, appData, uciSave
 	};
 
 	// Setup all interactive listeners and event routing logic
-	setupKeyGenEvents(ui, instance_id, state, appData, uciSaveApplyRestartCallback, secureFileCallbacks);
+	setupKeyGenEvents(ui, instance_id, state, appData, uciSaveApplyRestartCallback, secureFileCallbacks, customKeyDir);
 
 	// Render the complete key generator overlay view layout structure
 	L.ui.showModal(TXT.KEY.title_main + ' (' + displayId + ')', [

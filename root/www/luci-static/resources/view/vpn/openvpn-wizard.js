@@ -291,7 +291,11 @@ const WIZARD_PARAMS_TEMPLATE = Object.freeze({
 	isServerBackup: false,
 	externalMode: false,
 	fwMode: 's2s',
-	devName: ''
+	devName: '',
+	customInstanceId: '',
+	keyDir: '',
+	ccdDir: '',
+	initialClients: null
 });
 
 
@@ -370,6 +374,54 @@ const sanitizeInputText = function (value) {
 /**
  * Cleans a name string to remove bad characters and make it safe for files or text.
  */
+const buildSafeInstanceId = function (rawName, fallbackNum, appData) {
+	const translitMap = {
+		'\u0430': 'a', '\u0431': 'b', '\u0432': 'v', '\u0433': 'g', '\u0434': 'd', '\u0435': 'e', '\u0451': 'e', '\u0436': 'zh',
+		'\u0437': 'z', '\u0438': 'i', '\u0439': 'y', '\u043a': 'k', '\u043b': 'l', '\u043c': 'm', '\u043d': 'n', '\u043e': 'o',
+		'\u043f': 'p', '\u0440': 'r', '\u0441': 's', '\u0442': 't', '\u0443': 'u', '\u0444': 'f', '\u0445': 'h', '\u0446': 'ts',
+		'\u0447': 'ch', '\u0448': 'sh', '\u0449': 'sch', '\u044a': '', '\u044b': 'y', '\u044c': '', '\u044d': 'e', '\u044e': 'yu', '\u044f': 'ya'
+	};
+	let base = String(rawName || '').trim().toLowerCase();
+	let mapped = '';
+	for (let i = 0; i < base.length; i++) {
+		const ch = base.charAt(i);
+		mapped += (Object.prototype.hasOwnProperty.call(translitMap, ch)) ? translitMap[ch] : ch;
+	}
+	let slug = mapped.replace(/[^a-z0-9_]+/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '');
+	if (/^\d/.test(slug)) {
+		slug = 'v_' + slug;
+	}
+	if (slug.length > 12) {
+		slug = slug.substring(0, 12).replace(/_+$/g, '');
+	}
+	if (!slug) {
+		slug = 'instance' + (fallbackNum || 1);
+	}
+
+	const isUsed = function (candidate) {
+		if (L.uci && L.uci.get('openvpn', candidate)) return true;
+		if (appData && Array.isArray(appData.ovpnUciSections)) {
+			for (let k = 0; k < appData.ovpnUciSections.length; k++) {
+				if (appData.ovpnUciSections[k] && appData.ovpnUciSections[k]['.name'] === candidate) return true;
+			}
+		}
+		return false;
+	};
+
+	if (!isUsed(slug)) {
+		return slug;
+	}
+	for (let suffix = 2; suffix < 99; suffix++) {
+		const sfxStr = '_' + suffix;
+		const head = slug.substring(0, Math.max(1, 12 - sfxStr.length)).replace(/_+$/g, '');
+		const candidate = head + sfxStr;
+		if (!isUsed(candidate)) {
+			return candidate;
+		}
+	}
+	return 'instance' + (fallbackNum || 1);
+};
+
 const getValidCommonName = function (name) {
 	if (!name) {
 		return null;
@@ -1229,13 +1281,20 @@ const createServerInstance = async function (scenarioSelect, elements, protoSele
 		publicIpOrDomain = await wizardData.networkCallbacks.cleanIpOrDomain(rawIpOrDomain);
 	}
 
+	const rawDisplayName = sanitizeInputLine(elements.inputs.displayName.value);
+	const customServerId = rawDisplayName ? buildSafeInstanceId(rawDisplayName, wizardData.instanceNumber, wizardData.appData) : ('instance' + wizardData.instanceNumber);
+
 	// Assemble only the structural parameters required by the system
 	const wizardParams = Object.assign({}, WIZARD_PARAMS_TEMPLATE, {
+		customInstanceId: customServerId,
+		keyDir: '/etc/openvpn/' + customServerId + '/keys/',
+		ccdDir: '/etc/openvpn/' + customServerId + '/ccd',
+		initialClients: Array.isArray(activeSubParams.initialClients) ? activeSubParams.initialClients : [],
 		role: OPENVPN.ROLE.SERVER,
 		port: internalPortVal,
 		portExtern: activeSubParams.isApMode ? externalPortVal : internalPortVal,
 		proto: protoSelect.value,
-		displayName: sanitizeInputLine(elements.inputs.displayName.value),
+		displayName: rawDisplayName,
 		strategy: activeSubParams.strategy || OPENVPN.STRATEGY.STANDARD,
 		clients: Array.isArray(activeSubParams.clients) ? activeSubParams.clients : [],
 		isApMode: activeSubParams.isApMode,
@@ -1272,6 +1331,81 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 	const radioRedirect = E('input', { 'type': 'radio', 'name': 'wizard_strategy_group', 'value': OPENVPN.STRATEGY.REDIRECT, 'checked': 'checked', 'style': 'width:18px; height:18px; margin:0; cursor:pointer;' });
 	const radioLanOnly = E('input', { 'type': 'radio', 'name': 'wizard_strategy_group', 'value': OPENVPN.STRATEGY.STANDARD, 'style': 'width:18px; height:18px; margin:0; cursor:pointer;' });
 
+	const initialClients = [];
+	const clientInput = E('input', {
+		'type': 'text',
+		'class': 'cbi-input-text',
+		'placeholder': _('e.g. phone1, laptop-alex'),
+		'style': 'flex:1; min-width:180px; font-family:var(--font-monospace, monospace);'
+	});
+	const addClientBtn = E('button', {
+		'class': 'cbi-button cbi-button-add',
+		'style': 'font-weight:bold; white-space:nowrap;'
+	}, [ICON.PLUS + _('Add Client')]);
+	const clientErrNode = E('div', {
+		'style': 'display:none; margin-top:8px; padding:8px 10px; border-left:4px solid var(--warn-color-high, #efbd0b); background:color-mix(in srgb, var(--warn-color-high, #efbd0b) 15%, transparent); font-size:12px; font-weight:bold; border-radius:4px;'
+	});
+	const clientsTbody = E('tbody');
+	const clientsTable = E('table', { 'class': 'table cbi-section-table', 'style': 'width:100%; margin-top:10px; display:none;' }, [
+		E('thead', {}, [
+			E('tr', { 'class': 'cbi-section-table-titles' }, [
+				E('th', { 'class': 'cbi-section-table-cell' }, _('Client Name (CN)')),
+				E('th', { 'class': 'cbi-section-table-cell', 'style': 'width:20%; text-align:right;' }, TXT.INFO.action)
+			])
+		]),
+		clientsTbody
+	]);
+
+	const refreshClientsList = function () {
+		clientsTbody.innerHTML = '';
+		if (initialClients.length === 0) {
+			clientsTable.style.display = 'none';
+			return;
+		}
+		clientsTable.style.display = 'table';
+		initialClients.forEach(function (cn, idx) {
+			const delBtn = E('button', { 'class': 'cbi-button cbi-button-remove' }, [ICON.REMOVE + TXT.BTN.delete]);
+			delBtn.addEventListener('click', function (ev) {
+				ev.preventDefault();
+				initialClients.splice(idx, 1);
+				refreshClientsList();
+			});
+			clientsTbody.appendChild(E('tr', { 'class': 'cbi-section-table-row' }, [
+				E('td', { 'style': 'font-family:monospace; font-weight:bold;' }, [ICON.PHONE + cn]),
+				E('td', { 'style': 'text-align:right;' }, [delBtn])
+			]));
+		});
+	};
+
+	clientInput.addEventListener('input', function () {
+		clientInput.classList.remove('cbi-input-invalid');
+		clientErrNode.style.display = 'none';
+	});
+
+	addClientBtn.addEventListener('click', function (ev) {
+		ev.preventDefault();
+		clientErrNode.style.display = 'none';
+		const rawCn = sanitizeInputLine(clientInput.value);
+		const cleanCn = getValidCommonName(rawCn);
+		if (!rawCn || !cleanCn) {
+			clientInput.classList.add('cbi-input-invalid');
+			clientErrNode.textContent = ICON.WARNING + _('Invalid client name (use 2-64 letters, numbers, hyphens or underscores).');
+			clientErrNode.style.display = 'block';
+			return;
+		}
+		const isDup = initialClients.some(function (c) { return c.toLowerCase() === cleanCn.toLowerCase(); });
+		if (isDup) {
+			clientInput.classList.add('cbi-input-invalid');
+			clientErrNode.textContent = ICON.WARNING + _('Client with this name is already added.');
+			clientErrNode.style.display = 'block';
+			return;
+		}
+		initialClients.push(cleanCn);
+		clientInput.value = '';
+		refreshClientsList();
+		clientInput.focus();
+	});
+
 	// Build the HTML layout block with simple labels
 	const node = E('div', { 'style': 'margin-bottom:15px;' }, [
 		E('div', { 'class': 'cbi-value' }, [
@@ -1288,6 +1422,17 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 				E('div', { 'class': 'cbi-value-description', 'style': 'margin-top:6px; margin-left:0; padding-left:0; color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff)' }, TXT.MSG.choose_how_send_through_vpn)
 			])
 		]),
+		E('div', { 'class': 'cbi-value', 'style': 'margin-top:12px; padding-top:12px; border-top:1px dashed var(--border-color-medium, #cbd5e1);' }, [
+			E('label', { 'class': 'cbi-value-title' }, _('Initial Clients (Optional)')),
+			E('div', { 'class': 'cbi-value-field', 'style': 'width:100%;' }, [
+				E('div', { 'style': 'display:flex; gap:8px; align-items:center; flex-wrap:wrap;' }, [clientInput, addClientBtn]),
+				E('div', { 'class': 'cbi-value-description', 'style': 'margin-top:4px; color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff);' },
+					_('Optional: Pre-create client certificates right after server setup (you can also add clients later via Export).')
+				),
+				clientErrNode,
+				clientsTable
+			])
+		]),
 		// Inject the physical HTML element from the alert component framework
 		portForwardingAlert.node
 	]);
@@ -1296,14 +1441,23 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 	return {
 		node: node,
 
-		// No special field check needed for this option, always return true
-		validate: function () { return true; },
+		validate: function () {
+			clientErrNode.style.display = 'none';
+			if (sanitizeInputLine(clientInput.value) !== '') {
+				clientErrNode.textContent = ICON.WARNING + _('You typed a client name. Please click "Add Client" or clear the input field to continue.');
+				clientErrNode.style.display = 'block';
+				clientInput.focus();
+				return false;
+			}
+			return true;
+		},
 
 		getParams: function () {
 			return {
 				role: OPENVPN.ROLE.SERVER,
 				strategy: radioRedirect.checked ? OPENVPN.STRATEGY.REDIRECT : OPENVPN.STRATEGY.STANDARD,
-				isApMode: portForwardingAlert.isAlertActive()
+				isApMode: portForwardingAlert.isAlertActive(),
+				initialClients: initialClients.slice()
 			};
 		}
 	};
@@ -1762,7 +1916,7 @@ fwMode: fwModeSelect.value
 /**
  * Builds the HTML layout block for Step 1 (VPN Name and Selection)
  */
-const buildWizardStep1Row = function (displayNameInput, radioConnectServer, radioSiteServer, radioSiteClientMatrix, hideClient) {
+const buildWizardStep1Row = function (displayNameInput, idPreviewLine, radioConnectServer, radioSiteServer, radioSiteClientMatrix, hideClient) {
 
 	let styleHide = '';
 	if (hideClient === true) {
@@ -1773,7 +1927,7 @@ const buildWizardStep1Row = function (displayNameInput, radioConnectServer, radi
 		// Row A: Choose a custom name for the VPN instance
 		E('div', { 'class': 'cbi-value' }, [
 			E('label', { 'class': 'cbi-value-title' }, TXT.INFO.vpn_name),
-			E('div', { 'class': 'cbi-value-field' }, [displayNameInput])
+			E('div', { 'class': 'cbi-value-field' }, [displayNameInput, idPreviewLine])
 		]),
 
 		// Row B: Select the VPN connection type
@@ -2004,6 +2158,16 @@ const createWizardInputElements = function (buttons, wizardData, selectedScenari
 	const radioUdp = E('input', { 'type': 'radio', 'name': 'wizard_proto_group', 'value': OPENVPN.PROTO.udp, 'style': 'width:18px; height:18px; margin:0; cursor:pointer;' });
 	const radioTcp = E('input', { 'type': 'radio', 'name': 'wizard_proto_group', 'value': OPENVPN.PROTO.tcp, 'style': 'width:18px; height:18px; margin:0; cursor:pointer;' });
 	const displayNameInput = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': TXT.MSG.placeholder_myhomevpn, 'style': 'width:100%;' });
+	const wizardIdPreview = E('div', {
+		'style': 'margin-top:4px; font-size:11px; font-family:var(--font-monospace, monospace); color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff);'
+	}, '');
+	const refreshWizardIdPreview = function () {
+		const raw = sanitizeInputLine(displayNameInput.value);
+		const previewId = raw ? buildSafeInstanceId(raw, wizardData.instanceNumber, wizardData.appData) : ('instance' + wizardData.instanceNumber);
+		wizardIdPreview.textContent = _('UCI ID: ') + previewId + '   |   /etc/openvpn/' + previewId + '/{keys,ccd}';
+	};
+	displayNameInput.addEventListener('input', refreshWizardIdPreview);
+	refreshWizardIdPreview();
 	const ddnsInput = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': TXT.MSG.placeholder_mydomain_publicip, 'style': 'width:100%; font-weight:bold; color:var(--primary-color-high, #1976d2);' });
 	const portInput = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'style': 'font-family:var(--font-monospace, monospace)' });
 	const externPortInput = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'style': 'font-family:var(--font-monospace, monospace)' });
@@ -2051,6 +2215,7 @@ const createWizardInputElements = function (buttons, wizardData, selectedScenari
 		radios: { connectServer: radioConnect, siteServer: radioSiteServer, siteClient: radioSiteClient, udp: radioUdp, tcp: radioTcp },
 		inputs: {
 			displayName: displayNameInput,
+			idPreview: wizardIdPreview,
 			ddns: ddnsInput,
 			connectionType: connectionTypeSelect,
 			ddnsProvider: ddnsProviderSelect,
@@ -2363,14 +2528,11 @@ const handleButtonNextClick = function (state, elements, buttons, portForwarding
 
 	switch (state.currentStep) {
 		case 1: {
-			// Name Validation filter rules matching alphanumeric structures
-			if (elements.inputs.displayName.value && !/^[a-zA-Z0-9_-]*$/.test(elements.inputs.displayName.value)) {
+			const cleanDisplayVal = sanitizeInputLine(elements.inputs.displayName.value);
+			if (cleanDisplayVal.length > 48) {
 				elements.inputs.displayName.classList.add('cbi-input-invalid');
 				elements.inputs.displayName.focus();
-
-				const nameError = ICON.ERROR + ' ' + TXT.ERROR.vpn_name_validation;
-				showMessage(nameError, MESSAGE_TYPE.ERROR, elements.info.messageBox);
-
+				showMessage(ICON.ERROR + ' ' + _('VPN Name must be 48 characters or fewer.'), MESSAGE_TYPE.ERROR, elements.info.messageBox);
 				return;
 			}
 			elements.inputs.displayName.classList.remove('cbi-input-invalid');
@@ -2872,7 +3034,7 @@ const openWizardModal = function (wizardData, optionalHideClient) {
 		currentStep: wizardData.forcedScenario ? 2 : 1,
 		nodes: { descr: descrNode },
 		rows: {
-			step1: buildWizardStep1Row(elements.inputs.displayName, elements.radios.connectServer, elements.radios.siteServer, elements.radios.siteClient, optionalHideClient),
+			step1: buildWizardStep1Row(elements.inputs.displayName, elements.inputs.idPreview, elements.radios.connectServer, elements.radios.siteServer, elements.radios.siteClient, optionalHideClient),
 			step2: buildWizardStep2Row(elements.subNodes.connectServer.node, elements.subNodes.siteServer.node, elements.subNodes.siteClient.node),
 			step3: buildWizardStep3Row(elements.inputs, elements.radios.udp, elements.radios.tcp, buttons, portForwardingAlert.node)
 		}
@@ -2932,57 +3094,6 @@ const openWizardModal = function (wizardData, optionalHideClient) {
 			])
 		])
 	], 'ovpn-plus-wizard-modal');
-};
-
-/**
- * Sanitizes a user-supplied profile name into a safe short UCI section ID ([a-z0-9_], max 12 chars)
- */
-const buildSafeInstanceId = function (rawName, fallbackNum, appData) {
-	const translitMap = {
-		'\u0430': 'a', '\u0431': 'b', '\u0432': 'v', '\u0433': 'g', '\u0434': 'd', '\u0435': 'e', '\u0451': 'e', '\u0436': 'zh',
-		'\u0437': 'z', '\u0438': 'i', '\u0439': 'y', '\u043a': 'k', '\u043b': 'l', '\u043c': 'm', '\u043d': 'n', '\u043e': 'o',
-		'\u043f': 'p', '\u0440': 'r', '\u0441': 's', '\u0442': 't', '\u0443': 'u', '\u0444': 'f', '\u0445': 'h', '\u0446': 'ts',
-		'\u0447': 'ch', '\u0448': 'sh', '\u0449': 'sch', '\u044a': '', '\u044b': 'y', '\u044c': '', '\u044d': 'e', '\u044e': 'yu', '\u044f': 'ya'
-	};
-	let base = String(rawName || '').trim().toLowerCase();
-	let mapped = '';
-	for (let i = 0; i < base.length; i++) {
-		const ch = base.charAt(i);
-		mapped += (Object.prototype.hasOwnProperty.call(translitMap, ch)) ? translitMap[ch] : ch;
-	}
-	let slug = mapped.replace(/[^a-z0-9_]+/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '');
-	if (/^\d/.test(slug)) {
-		slug = 'v_' + slug;
-	}
-	if (slug.length > 12) {
-		slug = slug.substring(0, 12).replace(/_+$/g, '');
-	}
-	if (!slug) {
-		slug = 'instance' + (fallbackNum || 1);
-	}
-
-	const isUsed = function (candidate) {
-		if (L.uci && L.uci.get('openvpn', candidate)) return true;
-		if (appData && Array.isArray(appData.ovpnUciSections)) {
-			for (let k = 0; k < appData.ovpnUciSections.length; k++) {
-				if (appData.ovpnUciSections[k] && appData.ovpnUciSections[k]['.name'] === candidate) return true;
-			}
-		}
-		return false;
-	};
-
-	if (!isUsed(slug)) {
-		return slug;
-	}
-	for (let suffix = 2; suffix < 99; suffix++) {
-		const sfxStr = '_' + suffix;
-		const head = slug.substring(0, Math.max(1, 12 - sfxStr.length)).replace(/_+$/g, '');
-		const candidate = head + sfxStr;
-		if (!isUsed(candidate)) {
-			return candidate;
-		}
-	}
-	return 'instance' + (fallbackNum || 1);
 };
 
 /**

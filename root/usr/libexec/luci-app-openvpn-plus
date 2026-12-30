@@ -314,7 +314,9 @@ internal_securepath() {
 		/etc/config/openvpn|\
 		/etc/config/openvpn-def|\
 		/etc/openvpn/luci/*|\
-		/etc/openvpn/keys/*)
+		/etc/openvpn/keys/*|\
+		/etc/openvpn/*/keys/*|\
+		/etc/openvpn/*/ccd/*)
 			# Full read and write access
 			return 0
 			;;
@@ -2004,12 +2006,13 @@ cleanup() {
 # Validate and extract cryptographic metadata for LuCI
 keymeta() {
 	shift # Remove "keymeta" from the arguments list
-	if [ "$#" -ne 1 ]; then
+	if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
 		printf "ERROR: Invalid number of parameters.\n" >&2
 		return 1
 	fi
 
 	local filename="$1"
+	local inst_id="${2:-}"
 
 	# Check filename (this completely neutralizes dangerous path traversal or execution injections)
 	if [ -z "$filename" ] || ! internal_checkname "$filename"; then
@@ -2018,6 +2021,9 @@ keymeta() {
 	fi
 
 	local absolute_path="/etc/openvpn/keys/$filename"
+	if [ -n "$inst_id" ] && internal_checkname "$inst_id" && [ -f "/etc/openvpn/${inst_id}/keys/${filename}" ]; then
+		absolute_path="/etc/openvpn/${inst_id}/keys/${filename}"
+	fi
 	local b64_payload=""
 	local cert_text=""
 	local hex_lines_count=0
@@ -2291,6 +2297,7 @@ keygen() {
 	local ca_key_buffer=""
 	local ca_cert_buffer=""
 	local ca_engine=""
+	local key_dir="/etc/openvpn/keys"
 
 	if [ ! -d "$key_dir" ]; then
 		mkdir -p "$key_dir"
@@ -2423,8 +2430,9 @@ keygen() {
 			(
 				set +e
 				printf "%s\n" "LOG: Validating local Certificate Authority access..." >> "$log_file"
-				local real_ca_file="/etc/openvpn/keys/ca_${instance}.crt"
-				local real_ca_key="/etc/openvpn/keys/ca_${instance}.crt"
+				local real_ca_file="/etc/openvpn/${instance}/keys/ca_${instance}.crt"
+				[ -s "$real_ca_file" ] || real_ca_file="/etc/openvpn/keys/ca_${instance}.crt"
+				local real_ca_key="$real_ca_file"
 				if [ ! -s "$real_ca_file" ] || [ ! -s "$out_client_key_file" ]; then
 					printf "%s\n" "ERROR: Required CA assets (/etc/openvpn/keys/ca_${instance}.crt) or client keys are missing!" >> "$log_file"
 				else
@@ -2499,7 +2507,8 @@ keygen() {
 			rm -f "$active_out"
 			local target_tls_name="OpenVPN-Client-TLSv2-${instance}"
 			if [ -n "$cname" ]; then target_tls_name="${cname}-TLSv2"; fi
-			local server_tls2_key="/etc/openvpn/keys/server_${instance}.tls2.key"
+			local server_tls2_key="/etc/openvpn/${instance}/keys/server_${instance}.tls2.key"
+			[ -s "$server_tls2_key" ] || server_tls2_key="/etc/openvpn/keys/server_${instance}.tls2.key"
 			(
 				set +e
 				printf "%s\n" "LOG: Invoking openvpn engine for asymmetric tls-crypt-v2 client key generation..." >> "$log_file"
@@ -2762,6 +2771,24 @@ keygen_worker() {
 	return $exit_code
 }
 
+mkdirserver() {
+	shift
+	if [ "$#" -ne 1 ]; then
+		printf "%s\n" "ERROR: Invalid number of parameters." >&2
+		return 1
+	fi
+	local srv_id="$1"
+	if ! internal_checkname "$srv_id"; then
+		printf "%s\n" "ERROR: Invalid character format in server id." >&2
+		return 1
+	fi
+	mkdir -p "/etc/openvpn/${srv_id}/keys/clients" "/etc/openvpn/${srv_id}/ccd"
+	chmod 700 "/etc/openvpn/${srv_id}" "/etc/openvpn/${srv_id}/keys" "/etc/openvpn/${srv_id}/keys/clients"
+	chmod 755 "/etc/openvpn/${srv_id}/ccd"
+	printf "%s\n" "/etc/openvpn/${srv_id}"
+	return 0
+}
+
 mkdirccd() {
 	shift
 	if [ "$#" -ne 1 ]; then
@@ -2780,7 +2807,7 @@ mkdirccd() {
 }
 
 usage() {
-	local args="{getl3dev|getmac|lanip|getnetstat|bestcrypto|readstatus|readfile|writefile|removefile|statfile|ovpnver|ovpnstart|ovpnrestart|ovpnstop|ovpnservice|firewallservice|firewallnft|openssldgst|symlink|iroute|cleanipdns|checkip|resolveip|checkport|checksroute|checkddns|publicip|wgetddns|ddnsservice|ucisortovpn|cleanup|keymeta|keygenclean|mkdirccd|initkeys|keygen} [parameters]"
+	local args="{getl3dev|getmac|lanip|getnetstat|bestcrypto|readstatus|readfile|writefile|removefile|statfile|ovpnver|ovpnstart|ovpnrestart|ovpnstop|ovpnservice|firewallservice|firewallnft|openssldgst|symlink|iroute|cleanipdns|checkip|resolveip|checkport|checksroute|checkddns|publicip|wgetddns|ddnsservice|ucisortovpn|cleanup|keymeta|keygenclean|mkdirccd|mkdirserver|initkeys|keygen} [parameters]"
 	# Check if the user gave an argument
 	if [ -z "$1" ]; then
 		echo "Usage: $0 $args"
@@ -2825,6 +2852,7 @@ case "$1" in
 	keymeta)        keymeta "$@" ;;
 	keygenclean)	keygenclean ;;
 	mkdirccd)		mkdirccd "$@" ;;
+	mkdirserver)	mkdirserver "$@" ;;
 
 	# async worker with start-stop-daemon
 	firewallservice)		firewallservice_async "$@" ;;

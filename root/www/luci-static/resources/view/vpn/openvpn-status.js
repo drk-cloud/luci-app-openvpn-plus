@@ -1008,7 +1008,7 @@ const parseRemoteSubnets = function (content, role, noCIDR) {
 /**
  * Safe parser to get ONLY the active status refresh seconds from the configuration file text
  */
-const parseClientRefresh = function (content, instNum) {
+const parseClientRefresh = function (content, instNum, instId) {
 	if (!content) {
 		return 5;
 	}
@@ -1016,7 +1016,8 @@ const parseClientRefresh = function (content, instNum) {
 	// Example: status /var/run/openvpn.instance1.status 5
 
 	// Match line starting with status, path, instance filename, space, and digits
-	const patternStr = '^status\\s+\\S+openvpn\\.instance' + instNum + '\\.status\\s+(\\d+)(?:\\s|$)';
+	const safeId = instId ? instId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : 'instance' + instNum;
+	const patternStr = '^status\\s+\\S+openvpn\\.(?:instance' + instNum + '|' + safeId + ')\\.status\\s+(\\d+)(?:\\s|$)';
 	const refreshRegex = new RegExp(patternStr, 'm');
 	const refreshMatch = content.match(refreshRegex);
 
@@ -1219,7 +1220,7 @@ devName = devMatch[1];
 	const portExternMatch = inst.confContent.match(/^setenv\s+portextern\s+(\d+)/m);
 	inst.portExtern = portExternMatch ? parseInt(portExternMatch[1], 10) : currentPort;
 	inst.proto = parseProtoFromConfig(lines);
-	inst.clientRefresh = parseClientRefresh(inst.confContent, instNum);
+	inst.clientRefresh = parseClientRefresh(inst.confContent, instNum, id);
 
 
 	if (role === OPENVPN.ROLE.SERVER) {
@@ -1583,9 +1584,14 @@ const getStatusTable = function (instances, systemUptime, isLiveRefresh, pending
 		const displayId = customUciName ? customUciName : TXT.INFO.instance_x + inst.instNum;
 
 		// Create the instance type badge (Server / Client)
+		const isSrvRole = (role === OPENVPN.ROLE.SERVER);
+		const badgeColor = isSrvRole ? 'var(--primary-color-high, #1976d2)' : 'var(--success-color-high, #00ac59)';
 		const typeBadge = E('span', {
 			'class': 'ifacebadge',
-			'style': 'font-weight:normal !important; padding:2px 6px; border-radius:3px; background:var(--background-color, transparent) !important; border:1px solid var(--border-color-medium, #cbd5e1);'
+			'style': 'font-weight:bold !important; padding:2px 8px; border-radius:3px; ' +
+				'background:color-mix(in srgb, ' + badgeColor + ' 12%, transparent) !important; ' +
+				'color:' + badgeColor + ' !important; ' +
+				'border:1px solid ' + badgeColor + '; text-shadow:none !important; box-shadow:none !important;'
 		}, role.charAt(0).toUpperCase() + role.slice(1));
 
 		const isPending = (Array.isArray(pendingInstances) && pendingInstances.indexOf(inst.id) !== -1);

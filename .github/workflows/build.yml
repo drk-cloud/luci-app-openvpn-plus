@@ -9,36 +9,60 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Prepare feed directory
+      - name: Stage package files
         run: |
-          mkdir -p .build/feed/luci-app-openvpn-plus
-          cp -r Makefile root po LICENSE README.md .build/feed/luci-app-openvpn-plus/
-          sed -i "s/^PKG_RELEASE:=.*/PKG_RELEASE:=${{ github.run_number }}/" .build/feed/luci-app-openvpn-plus/Makefile
-          sed -i "s/__FORK_VERSION__/1.1.0-r${{ github.run_number }}/g" .build/feed/luci-app-openvpn-plus/root/www/luci-static/resources/view/vpn/openvpn.js
+          mkdir -p .build/pkgroot .build/dist
+          cp -r root/* .build/pkgroot/
+          sed -i 's/\r$//' .build/pkgroot/usr/libexec/luci-app-openvpn-plus
+          sed -i "s/__FORK_VERSION__/1.1.0-r${{ github.run_number }}/g" .build/pkgroot/www/luci-static/resources/view/vpn/openvpn.js
 
-      - name: Build package with OpenWrt SDK
-        uses: openwrt/gh-action-sdk@main
-        env:
-          ARCH: aarch64_generic-openwrt-25.12
-          FEED_DIR: ${{ github.workspace }}/.build/feed
-          FEEDNAME: custom
-          PACKAGES: luci-app-openvpn-plus
-          NO_REFRESH_CHECK: true
-          NO_SHFMT_CHECK: true
-          BUILD_LOG: true
+          find .build/pkgroot -type d -exec chmod 0755 {} +
+          find .build/pkgroot -type f -exec chmod 0644 {} +
+          chmod 0755 .build/pkgroot/usr/libexec/luci-app-openvpn-plus
 
-      - name: Collect built APK
+          mkdir -p .build/pkgroot/lib/apk/packages
+          (cd .build/pkgroot && find . \( -type f -o -type l \) | sed 's|^\.|/|' | sort) > .build/pkgroot/lib/apk/packages/luci-app-openvpn-plus.list
+          chmod 0644 .build/pkgroot/lib/apk/packages/luci-app-openvpn-plus.list
+
+          cat <<'EOF' > .build/pre-deinstall
+          #!/bin/sh
+          if [ -z "${IPKG_INSTROOT}" ]; then
+          rm -rf /etc/openvpn/keys/*default*
+          rm -rf /etc/openvpn/luci/*default*
+          rm -rf /tmp/run/openvpn.instance*.status
+          fi
+          exit 0
+          EOF
+          chmod 0755 .build/pre-deinstall
+
+      - name: Build APK with apk-tools v3 (alpine:edge)
         run: |
-          mkdir -p dist
-          find bin/packages/ -type f -name "luci-app-openvpn-plus*.apk" -exec cp {} dist/ \;
-          ls -la dist/
+          docker run --rm -v "${{ github.workspace }}/.build:/work" alpine:edge sh -ec '
+            apk --version
+            apk mkpkg \
+              --info "name:luci-app-openvpn-plus" \
+              --info "version:1.1.0-r${{ github.run_number }}" \
+              --info "description:LuCI support for Ready-to-Use OpenVPN Setup (Plus Edition)" \
+              --info "arch:noarch" \
+              --info "license:Apache-2.0" \
+              --info "origin:luci-app-openvpn-plus" \
+              --info "url:https://github.com/masmbit/luci-app-openvpn-plus" \
+              --info "maintainer:Manfred Jaider <info@masmbit.com>" \
+              --info "depends:luci-base luci-lib-uqr openvpn-openssl openssl-util firewall4 uclient-fetch" \
+              --script "pre-deinstall:/work/pre-deinstall" \
+              --files /work/pkgroot \
+              --output "/work/dist/luci-app-openvpn-plus-1.1.0-r${{ github.run_number }}.apk"
+            chmod 0644 /work/dist/*.apk
+            ls -la /work/dist/
+          '
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7
         with:
-          path: dist/*.apk
+          path: .build/dist/*.apk
           archive: false

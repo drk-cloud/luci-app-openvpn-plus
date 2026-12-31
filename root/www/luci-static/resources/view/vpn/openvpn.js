@@ -1258,6 +1258,23 @@ const escapeRegExp = function (str) {
 /**
  * Generate configuration file text for an OpenVPN server profile instance
  */
+const getNextFreeMgmtPort = function (appData) {
+	const usedPorts = {};
+	if (appData && Array.isArray(appData.instances)) {
+		appData.instances.forEach(function (inst) {
+			if (inst && inst.confContent) {
+				const m = inst.confContent.match(/^\s*management\s+\S+\s+(\d+)/m);
+				if (m && m[1]) usedPorts[parseInt(m[1], 10)] = true;
+			}
+		});
+	}
+	let p = 17501;
+	while (usedPorts[p] && p < 17999) {
+		p++;
+	}
+	return p;
+};
+
 const generateServerConfig = async function (appData, newInstanceItem, wizardParams) {
 	if (!appData.serverTemplate) {
 		return '';
@@ -1303,6 +1320,12 @@ const generateServerConfig = async function (appData, newInstanceItem, wizardPar
 
 	if (targetCcdDir) {
 		config += '\n# Per-client CCD directory\nclient-config-dir ' + targetCcdDir + '\n';
+	}
+
+	if (!/^\s*management\s+/m.test(config)) {
+		const mgmtPort = getNextFreeMgmtPort(appData);
+		config += '\n# --- Management Interface (Localhost only, for client Disconnect) ---\n';
+		config += 'management 127.0.0.1 ' + mgmtPort + '\n';
 	}
 
 	if (wizardParams && wizardParams.strategy !== OPENVPN.STRATEGY.SITETOSITE) {
@@ -5385,6 +5408,33 @@ const renderInstanceBox = function (s, idx, appData) {
 		}, [fgCheckbox, E('span', {}, ICON.SHIELD + TXT.FIREWALL.flood_guard)]);
 	}
 
+	let mgmtControl = '';
+	if (isServerRole) {
+		const hasMgmt = /^\s*management\s+127\.0\.0\.1\s+\d+/m.test(confContent);
+		const mgmtCb = E('input', {
+			'type': 'checkbox',
+			'id': 'cb_mgmt_' + instance_id,
+			'style': 'margin-right: 5px; cursor: pointer; width: 15px; height: 15px; vertical-align: middle;',
+			'checked': hasMgmt ? 'checked' : null
+		});
+		mgmtCb.addEventListener('change', function (ev) {
+			let curText = sanitizeInputText(txtArea.value);
+			curText = curText.replace(/^[ \t]*# --- Management Interface[^\r\n]*\r?\n?/gm, '').replace(/^[ \t]*management\s+[^\r\n]+\r?\n?/gm, '').trim();
+			if (ev.target.checked) {
+				const nextMgmtPort = getNextFreeMgmtPort(appData);
+				curText += '\n\n# --- Management Interface (Localhost only, for client Disconnect) ---\nmanagement 127.0.0.1 ' + nextMgmtPort + '\n';
+			}
+			txtArea.value = curText + '\n';
+			const freshOriginalText = sectionRootNode.getAttribute('data-original-content') || '';
+			handleInstanceSave(instance_id, instObj, role, txtArea, saveBtn, cNotice, freshOriginalText, sectionRootNode, appData);
+		});
+		mgmtControl = E('label', {
+			'for': 'cb_mgmt_' + instance_id,
+			'title': _('Enable localhost management socket (127.0.0.1) for per-client Disconnect button in Status.'),
+			'style': 'display: inline-flex; align-items: center; margin-right: 14px; font-size: 12px; font-weight: bold; cursor:pointer;'
+		}, [mgmtCb, E('span', {}, _('Mgmt (Disconnect)'))]);
+	}
+
 	const showIssuedClientsBox = (isServerRole && !instObj.serverSiteToSite && !isManualFw);
 
 	// Build the main frame section layout
@@ -5401,7 +5451,7 @@ const renderInstanceBox = function (s, idx, appData) {
 				roleBadgeNode,
 				stateBadgeNode
 			]),
-			E('div', { 'style': 'display: inline-flex; align-items: center; flex-wrap:wrap;' }, [floodGuardControl, nameInput, checkboxContainer])
+			E('div', { 'style': 'display: inline-flex; align-items: center; flex-wrap:wrap;' }, [mgmtControl, floodGuardControl, nameInput, checkboxContainer])
 		]),
 
 		// BODY WRAPPER: Implements a clean unified padding area exclusively for the lower configuration elements

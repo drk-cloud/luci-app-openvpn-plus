@@ -2771,6 +2771,50 @@ keygen_worker() {
 	return $exit_code
 }
 
+disconnectclient() {
+	shift
+	if [ "$#" -ne 3 ]; then
+		printf "%s\n" "ERROR: Invalid number of parameters." >&2
+		return 1
+	fi
+	local instance="$1"
+	local target="$2"
+	local mgmt_port="$3"
+
+	if ! internal_checkname "$instance"; then
+		printf "%s\n" "ERROR: Invalid instance name." >&2
+		return 1
+	fi
+	case "$mgmt_port" in
+		""|*[!0-9]*)
+			printf "%s\n" "ERROR: Invalid management port." >&2
+			return 1
+			;;
+	esac
+	case "$target" in
+		""|*[!a-zA-Z0-9._:\[\]-]*)
+			printf "%s\n" "ERROR: Invalid client target." >&2
+			return 1
+			;;
+	esac
+
+	local conf_file="/etc/openvpn/luci/${instance}.conf"
+	if [ ! -f "$conf_file" ] || ! grep -Eq "^[[:space:]]*management[[:space:]]+127\.0\.0\.1[[:space:]]+${mgmt_port}([[:space:]]|$)" "$conf_file"; then
+		printf "%s\n" "ERROR: Management port not configured for instance." >&2
+		return 1
+	fi
+
+	local out
+	out=$(printf 'kill %s\r\nquit\r\n' "$target" | /usr/bin/nc 127.0.0.1 "$mgmt_port" 2>&1)
+	logger -t openvpn-luci "disconnectclient(${instance}): target='${target}' -> ${out}"
+	if printf "%s" "$out" | grep -q "SUCCESS:"; then
+		printf "%s\n" "SUCCESS: Client ${target} disconnected."
+		return 0
+	fi
+	printf "%s\n" "ERROR: ${out:-Failed to disconnect client}" >&2
+	return 1
+}
+
 authverify() {
 	shift
 	local cred_file="${1:-}"
@@ -2863,7 +2907,7 @@ mkdirccd() {
 }
 
 usage() {
-	local args="{getl3dev|getmac|lanip|getnetstat|bestcrypto|readstatus|readfile|writefile|removefile|statfile|ovpnver|ovpnstart|ovpnrestart|ovpnstop|ovpnservice|firewallservice|firewallnft|openssldgst|symlink|iroute|cleanipdns|checkip|resolveip|checkport|checksroute|checkddns|publicip|wgetddns|ddnsservice|ucisortovpn|cleanup|keymeta|keygenclean|mkdirccd|mkdirserver|authverify|initkeys|keygen} [parameters]"
+	local args="{getl3dev|getmac|lanip|getnetstat|bestcrypto|readstatus|readfile|writefile|removefile|statfile|ovpnver|ovpnstart|ovpnrestart|ovpnstop|ovpnservice|firewallservice|firewallnft|openssldgst|symlink|iroute|cleanipdns|checkip|resolveip|checkport|checksroute|checkddns|publicip|wgetddns|ddnsservice|ucisortovpn|cleanup|keymeta|keygenclean|mkdirccd|mkdirserver|authverify|disconnectclient|initkeys|keygen} [parameters]"
 	# Check if the user gave an argument
 	if [ -z "$1" ]; then
 		echo "Usage: $0 $args"
@@ -2910,6 +2954,7 @@ case "$1" in
 	mkdirccd)		mkdirccd "$@" ;;
 	mkdirserver)	mkdirserver "$@" ;;
 	authverify)		authverify "$@" ;;
+	disconnectclient)	disconnectclient "$@" ;;
 
 	# async worker with start-stop-daemon
 	firewallservice)		firewallservice_async "$@" ;;

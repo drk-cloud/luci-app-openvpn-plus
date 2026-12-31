@@ -295,7 +295,8 @@ const WIZARD_PARAMS_TEMPLATE = Object.freeze({
 	customInstanceId: '',
 	keyDir: '',
 	ccdDir: '',
-	initialClients: null
+	initialClients: null,
+	serverCertYears: '10'
 });
 
 
@@ -1290,6 +1291,7 @@ const createServerInstance = async function (scenarioSelect, elements, protoSele
 		keyDir: '/etc/openvpn/' + customServerId + '/keys/',
 		ccdDir: '/etc/openvpn/' + customServerId + '/ccd',
 		initialClients: Array.isArray(activeSubParams.initialClients) ? activeSubParams.initialClients : [],
+		serverCertYears: activeSubParams.serverCertYears || '10',
 		role: OPENVPN.ROLE.SERVER,
 		port: internalPortVal,
 		portExtern: activeSubParams.isApMode ? externalPortVal : internalPortVal,
@@ -1331,13 +1333,43 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 	const radioRedirect = E('input', { 'type': 'radio', 'name': 'wizard_strategy_group', 'value': OPENVPN.STRATEGY.REDIRECT, 'checked': 'checked', 'style': 'width:18px; height:18px; margin:0; cursor:pointer;' });
 	const radioLanOnly = E('input', { 'type': 'radio', 'name': 'wizard_strategy_group', 'value': OPENVPN.STRATEGY.STANDARD, 'style': 'width:18px; height:18px; margin:0; cursor:pointer;' });
 
+	const serverYearsSelect = E('select', { 'class': 'cbi-input-select', 'style': 'width:100%; max-width:220px;' }, [
+		E('option', { 'value': '1' }, _('1 Year')),
+		E('option', { 'value': '2' }, _('2 Years')),
+		E('option', { 'value': '3' }, _('3 Years')),
+		E('option', { 'value': '5' }, _('5 Years')),
+		E('option', { 'value': '10', 'selected': 'selected' }, _('10 Years (Default)'))
+	]);
+
 	const initialClients = [];
 	const clientInput = E('input', {
 		'type': 'text',
 		'class': 'cbi-input-text',
-		'placeholder': _('e.g. phone1, laptop-alex'),
-		'style': 'flex:1; min-width:180px; font-family:var(--font-monospace, monospace);'
+		'placeholder': _('Client CN (e.g. phone1)'),
+		'style': 'flex:1; min-width:140px; font-family:var(--font-monospace, monospace);'
 	});
+	const clientPassInput = E('input', {
+		'type': 'password',
+		'class': 'cbi-input-text',
+		'placeholder': _('Password (required, min 4 chars)'),
+		'style': 'flex:1; min-width:150px; font-family:var(--font-monospace, monospace);'
+	});
+	const passToggleBtn = E('button', {
+		'class': 'cbi-button cbi-button-neutral',
+		'title': TXT.INFO.reveal_hide_password,
+		'style': 'padding:0 8px; font-weight:bold;',
+		'click': function (ev) {
+			ev.preventDefault();
+			clientPassInput.type = (clientPassInput.type === 'password') ? 'text' : 'password';
+		}
+	}, ['*']);
+	const clientYearsSelect = E('select', { 'class': 'cbi-input-select', 'style': 'width:110px;' }, [
+		E('option', { 'value': '1' }, _('1 Year')),
+		E('option', { 'value': '2' }, _('2 Years')),
+		E('option', { 'value': '3' }, _('3 Years')),
+		E('option', { 'value': '5', 'selected': 'selected' }, _('5 Years')),
+		E('option', { 'value': '10' }, _('10 Years'))
+	]);
 	const addClientBtn = E('button', {
 		'class': 'cbi-button cbi-button-add',
 		'style': 'font-weight:bold; white-space:nowrap;'
@@ -1350,6 +1382,8 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 		E('thead', {}, [
 			E('tr', { 'class': 'cbi-section-table-titles' }, [
 				E('th', { 'class': 'cbi-section-table-cell' }, _('Client Name (CN)')),
+				E('th', { 'class': 'cbi-section-table-cell' }, _('Validity')),
+				E('th', { 'class': 'cbi-section-table-cell' }, _('Password')),
 				E('th', { 'class': 'cbi-section-table-cell', 'style': 'width:20%; text-align:right;' }, TXT.INFO.action)
 			])
 		]),
@@ -1363,7 +1397,7 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 			return;
 		}
 		clientsTable.style.display = 'table';
-		initialClients.forEach(function (cn, idx) {
+		initialClients.forEach(function (item, idx) {
 			const delBtn = E('button', { 'class': 'cbi-button cbi-button-remove' }, [ICON.REMOVE + TXT.BTN.delete]);
 			delBtn.addEventListener('click', function (ev) {
 				ev.preventDefault();
@@ -1371,7 +1405,9 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 				refreshClientsList();
 			});
 			clientsTbody.appendChild(E('tr', { 'class': 'cbi-section-table-row' }, [
-				E('td', { 'style': 'font-family:monospace; font-weight:bold;' }, [ICON.PHONE + cn]),
+				E('td', { 'style': 'font-family:monospace; font-weight:bold;' }, [ICON.PHONE + item.cn]),
+				E('td', { 'style': 'font-family:monospace;' }, [item.years + ' ' + _('y')]),
+				E('td', { 'style': 'font-family:monospace;' }, ['******']),
 				E('td', { 'style': 'text-align:right;' }, [delBtn])
 			]));
 		});
@@ -1381,27 +1417,41 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 		clientInput.classList.remove('cbi-input-invalid');
 		clientErrNode.style.display = 'none';
 	});
+	clientPassInput.addEventListener('input', function () {
+		clientPassInput.classList.remove('cbi-input-invalid');
+		clientErrNode.style.display = 'none';
+	});
 
 	addClientBtn.addEventListener('click', function (ev) {
 		ev.preventDefault();
 		clientErrNode.style.display = 'none';
 		const rawCn = sanitizeInputLine(clientInput.value);
 		const cleanCn = getValidCommonName(rawCn);
+		const rawPass = String(clientPassInput.value || '').replace(/[\r\n]/g, '');
+
 		if (!rawCn || !cleanCn) {
 			clientInput.classList.add('cbi-input-invalid');
 			clientErrNode.textContent = ICON.WARNING + _('Invalid client name (use 2-64 letters, numbers, hyphens or underscores).');
 			clientErrNode.style.display = 'block';
 			return;
 		}
-		const isDup = initialClients.some(function (c) { return c.toLowerCase() === cleanCn.toLowerCase(); });
+		if (rawPass.length < 4) {
+			clientPassInput.classList.add('cbi-input-invalid');
+			clientErrNode.textContent = ICON.WARNING + _('Password is required (minimum 4 characters).');
+			clientErrNode.style.display = 'block';
+			clientPassInput.focus();
+			return;
+		}
+		const isDup = initialClients.some(function (c) { return c.cn.toLowerCase() === cleanCn.toLowerCase(); });
 		if (isDup) {
 			clientInput.classList.add('cbi-input-invalid');
 			clientErrNode.textContent = ICON.WARNING + _('Client with this name is already added.');
 			clientErrNode.style.display = 'block';
 			return;
 		}
-		initialClients.push(cleanCn);
+		initialClients.push({ cn: cleanCn, password: rawPass, years: clientYearsSelect.value || '5' });
 		clientInput.value = '';
+		clientPassInput.value = '';
 		refreshClientsList();
 		clientInput.focus();
 	});
@@ -1422,12 +1472,22 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 				E('div', { 'class': 'cbi-value-description', 'style': 'margin-top:6px; margin-left:0; padding-left:0; color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff)' }, TXT.MSG.choose_how_send_through_vpn)
 			])
 		]),
+		E('div', { 'class': 'cbi-value' }, [
+			E('label', { 'class': 'cbi-value-title' }, _('Server / CA Validity')),
+			E('div', { 'class': 'cbi-value-field' }, [serverYearsSelect])
+		]),
 		E('div', { 'class': 'cbi-value', 'style': 'margin-top:12px; padding-top:12px; border-top:1px dashed var(--border-color-medium, #cbd5e1);' }, [
 			E('label', { 'class': 'cbi-value-title' }, _('Initial Clients (Optional)')),
 			E('div', { 'class': 'cbi-value-field', 'style': 'width:100%;' }, [
-				E('div', { 'style': 'display:flex; gap:8px; align-items:center; flex-wrap:wrap;' }, [clientInput, addClientBtn]),
+				E('div', { 'style': 'display:flex; gap:6px; align-items:center; flex-wrap:wrap;' }, [
+					clientInput,
+					clientPassInput,
+					passToggleBtn,
+					clientYearsSelect,
+					addClientBtn
+				]),
 				E('div', { 'class': 'cbi-value-description', 'style': 'margin-top:4px; color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff);' },
-					_('Optional: Pre-create client certificates right after server setup (you can also add clients later via Export).')
+					_('Optional: Pre-create client certificates with MFA password right after server setup.')
 				),
 				clientErrNode,
 				clientsTable
@@ -1443,8 +1503,8 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 
 		validate: function () {
 			clientErrNode.style.display = 'none';
-			if (sanitizeInputLine(clientInput.value) !== '') {
-				clientErrNode.textContent = ICON.WARNING + _('You typed a client name. Please click "Add Client" or clear the input field to continue.');
+			if (sanitizeInputLine(clientInput.value) !== '' || String(clientPassInput.value || '') !== '') {
+				clientErrNode.textContent = ICON.WARNING + _('You typed client details. Please click "Add Client" or clear the input fields to continue.');
 				clientErrNode.style.display = 'block';
 				clientInput.focus();
 				return false;
@@ -1457,6 +1517,7 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 				role: OPENVPN.ROLE.SERVER,
 				strategy: radioRedirect.checked ? OPENVPN.STRATEGY.REDIRECT : OPENVPN.STRATEGY.STANDARD,
 				isApMode: portForwardingAlert.isAlertActive(),
+				serverCertYears: serverYearsSelect.value || '10',
 				initialClients: initialClients.slice()
 			};
 		}
@@ -1618,11 +1679,23 @@ const renderOptionSiteServer = function (portForwardingAlert, wizardData) {
 		});
 	});
 
+	const siteServerYearsSelect = E('select', { 'class': 'cbi-input-select', 'style': 'width:100%; max-width:220px;' }, [
+		E('option', { 'value': '1' }, _('1 Year')),
+		E('option', { 'value': '2' }, _('2 Years')),
+		E('option', { 'value': '3' }, _('3 Years')),
+		E('option', { 'value': '5' }, _('5 Years')),
+		E('option', { 'value': '10', 'selected': 'selected' }, _('10 Years (Default)'))
+	]);
+
 	// 7. Add all built elements to the main container box
 	containerNode.appendChild(branchesTable);
 	containerNode.appendChild(networkInputComponent.node);
 	containerNode.appendChild(addEntryBtn);
 	containerNode.appendChild(errorDisplayNode);
+	containerNode.appendChild(E('div', { 'class': 'cbi-value', 'style': 'margin-top:8px;' }, [
+		E('label', { 'class': 'cbi-value-title' }, _('Server / CA Validity')),
+		E('div', { 'class': 'cbi-value-field' }, [siteServerYearsSelect])
+	]));
 
 	refreshTableDisplay();
 
@@ -1670,6 +1743,7 @@ const renderOptionSiteServer = function (portForwardingAlert, wizardData) {
 				role: OPENVPN.ROLE.SERVER,
 				strategy: OPENVPN.STRATEGY.SITETOSITE,
 				isApMode: portForwardingAlert.isAlertActive(),
+				serverCertYears: siteServerYearsSelect.value || '10',
 				clients: clients
 			};
 		}

@@ -2771,6 +2771,62 @@ keygen_worker() {
 	return $exit_code
 }
 
+authverify() {
+	shift
+	local cred_file="${1:-}"
+	if [ -z "$cred_file" ] || ! internal_checkpath "$cred_file" || [ ! -f "$cred_file" ]; then
+		logger -t openvpn-luci "authverify: Missing or invalid credentials file."
+		return 1
+	fi
+
+	local u=""
+	local p=""
+	{
+		IFS= read -r u || true
+		IFS= read -r p || true
+	} < "$cred_file"
+
+	local cn="${common_name:-}"
+	if [ -z "$u" ] || [ -z "$p" ] || [ -z "$cn" ]; then
+		logger -t openvpn-luci "authverify: Rejected empty username, password, or CN."
+		return 1
+	fi
+
+	if [ "$u" != "$cn" ]; then
+		logger -t openvpn-luci "authverify: Rejected user '$u' (certificate CN '$cn' mismatch)."
+		return 1
+	fi
+
+	local db_file="${authusers:-}"
+	if [ -z "$db_file" ] || [ ! -f "$db_file" ]; then
+		logger -t openvpn-luci "authverify: Users database missing for '$cn'."
+		return 1
+	fi
+
+	local entry
+	entry=$(awk -F'|' -v user="$u" '$1 == user { print $0; exit }' "$db_file" 2>/dev/null)
+	if [ -z "$entry" ]; then
+		logger -t openvpn-luci "authverify: No password entry for user '$u'."
+		return 1
+	fi
+
+	local salt expected_hash actual_hash
+	salt=$(printf '%s' "$entry" | awk -F'|' '{print $2}')
+	expected_hash=$(printf '%s' "$entry" | awk -F'|' '{print $3}')
+	if [ -z "$salt" ] || [ -z "$expected_hash" ]; then
+		return 1
+	fi
+
+	actual_hash=$(printf '%s:%s' "$salt" "$p" | /usr/bin/openssl dgst -sha256 -r 2>/dev/null | awk '{print $1}')
+	if [ "$actual_hash" = "$expected_hash" ]; then
+		logger -t openvpn-luci "authverify: Authenticated '$u'."
+		return 0
+	fi
+
+	logger -t openvpn-luci "authverify: Invalid password for '$u'."
+	return 1
+}
+
 mkdirserver() {
 	shift
 	if [ "$#" -ne 1 ]; then
@@ -2807,7 +2863,7 @@ mkdirccd() {
 }
 
 usage() {
-	local args="{getl3dev|getmac|lanip|getnetstat|bestcrypto|readstatus|readfile|writefile|removefile|statfile|ovpnver|ovpnstart|ovpnrestart|ovpnstop|ovpnservice|firewallservice|firewallnft|openssldgst|symlink|iroute|cleanipdns|checkip|resolveip|checkport|checksroute|checkddns|publicip|wgetddns|ddnsservice|ucisortovpn|cleanup|keymeta|keygenclean|mkdirccd|mkdirserver|initkeys|keygen} [parameters]"
+	local args="{getl3dev|getmac|lanip|getnetstat|bestcrypto|readstatus|readfile|writefile|removefile|statfile|ovpnver|ovpnstart|ovpnrestart|ovpnstop|ovpnservice|firewallservice|firewallnft|openssldgst|symlink|iroute|cleanipdns|checkip|resolveip|checkport|checksroute|checkddns|publicip|wgetddns|ddnsservice|ucisortovpn|cleanup|keymeta|keygenclean|mkdirccd|mkdirserver|authverify|initkeys|keygen} [parameters]"
 	# Check if the user gave an argument
 	if [ -z "$1" ]; then
 		echo "Usage: $0 $args"
@@ -2853,6 +2909,7 @@ case "$1" in
 	keygenclean)	keygenclean ;;
 	mkdirccd)		mkdirccd "$@" ;;
 	mkdirserver)	mkdirserver "$@" ;;
+	authverify)		authverify "$@" ;;
 
 	# async worker with start-stop-daemon
 	firewallservice)		firewallservice_async "$@" ;;

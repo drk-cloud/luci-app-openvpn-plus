@@ -867,7 +867,7 @@ const openAutomatedPostKeyGenModal = async function (newInstanceItem, appData, w
 
 		await callbacks.createInstance(newInstanceItem, appData, wizardParams);
 
-		executeAsynchronousKeyGen(instance_id, KEYTYPE.pki, KEYTYPE.rsa2048_ec, KEYTYPE.y100, cnName, '', progressTextArea, callbacks.secureFileCallbacks, function (pkiSuccess, pkiData, nullData) {
+		executeAsynchronousKeyGen(instance_id, KEYTYPE.pki, KEYTYPE.rsa2048_ec, ((wizardParams && wizardParams.serverCertYears) ? String(wizardParams.serverCertYears) : "10"), cnName, '', progressTextArea, callbacks.secureFileCallbacks, function (pkiSuccess, pkiData, nullData) {
 			if (!pkiSuccess || !pkiData) {
 				progressTextArea.value += '\n' + ICON.ERROR + ' PKI generation failed.';
 				closeBtn.disabled = false;
@@ -896,11 +896,14 @@ const openAutomatedPostKeyGenModal = async function (newInstanceItem, appData, w
 
 					if (initClients.length > 0 && typeof callbacks.registerMobileClient === 'function') {
 						for (let ci = 0; ci < initClients.length; ci++) {
-							const clientCn = initClients[ci];
-							progressTextArea.value += '\n\n--------------------------------------------------\n' + ICON.ARROW + ' Generating initial client (' + (ci + 1) + '/' + initClients.length + '): ' + clientCn + '\n';
+							const rawItem = initClients[ci];
+							const clientCn = (typeof rawItem === 'string') ? rawItem : rawItem.cn;
+							const clientYears = (typeof rawItem === 'object' && rawItem.years) ? String(rawItem.years) : '5';
+							const clientPass = (typeof rawItem === 'object' && rawItem.password) ? String(rawItem.password) : '';
+							progressTextArea.value += '\n\n--------------------------------------------------\n' + ICON.ARROW + ' Generating initial client (' + (ci + 1) + '/' + initClients.length + '): ' + clientCn + ' (' + clientYears + 'y)\n';
 							progressTextArea.scrollTop = progressTextArea.scrollHeight;
 							const cPki = await new Promise(function (res) {
-								executeAsynchronousKeyGen(instance_id, KEYTYPE.client_pki, KEYTYPE.rsa2048_ec, KEYTYPE.y100, clientCn, '', progressTextArea, callbacks.secureFileCallbacks, function (ok, payload) {
+								executeAsynchronousKeyGen(instance_id, KEYTYPE.client_pki, KEYTYPE.rsa2048_ec, clientYears, clientCn, '', progressTextArea, callbacks.secureFileCallbacks, function (ok, payload) {
 									res(ok ? payload : null);
 								}, 'append');
 							});
@@ -917,7 +920,7 @@ const openAutomatedPostKeyGenModal = async function (newInstanceItem, appData, w
 								progressTextArea.value += '\n' + ICON.ERROR + ' Failed TLS2 for initial client: ' + clientCn;
 								continue;
 							}
-							await callbacks.registerMobileClient(instance_id, targetKeyDir, clientCn, cPki, cTls);
+							await callbacks.registerMobileClient(instance_id, targetKeyDir, clientCn, cPki, cTls, clientPass);
 							progressTextArea.value += '\n' + ICON.SUCCESS + ' Registered client: ' + clientCn + '\n';
 							progressTextArea.scrollTop = progressTextArea.scrollHeight;
 						}
@@ -1006,10 +1009,13 @@ const createKeyGenUiElements = function (role, defaultName, appData) {
 		'<label class="cbi-value-title">' + TXT.KEY.validity_days + '</label>' +
 		'<div class="cbi-value-field">' +
 		'<select id="' + CFG.ID.keygen_years + '" class="cbi-input-select">' +
-		'<option value="10">10 ' + TXT.INFO.years + '</option>' +
+		'<option value="1">1 ' + TXT.INFO.years + '</option>' +
+		'<option value="2">2 ' + TXT.INFO.years + '</option>' +
+		'<option value="3">3 ' + TXT.INFO.years + '</option>' +
+		'<option value="5">5 ' + TXT.INFO.years + '</option>' +
+		'<option value="10" selected="selected">10 ' + TXT.INFO.years + ' (' + TXT.INFO.default + ')</option>' +
 		'<option value="20">20 ' + TXT.INFO.years + '</option>' +
-		'<option value="50">50 ' + TXT.INFO.years + '</option>' +
-		'<option value="' + KEYTYPE.y100 + '" selected="selected">100 ' + TXT.INFO.years + ' (' + TXT.INFO.default + ')</option>' +
+		'<option value="' + KEYTYPE.y100 + '">100 ' + TXT.INFO.years + '</option>' +
 		'</select>' +
 		'</div>' +
 		'</div>' +
@@ -1146,6 +1152,7 @@ const setupKeyGenEvents = function (ui, instance_id, state, appData, uciSaveAppl
 		if (ui.nodes.warn) ui.nodes.warn.style.display = 'none';
 
 		// Toggle distinct button visibilities and the Common Name row layer instantly
+		const yrsEl = document.getElementById(CFG.ID.keygen_years);
 		if (state.mode === KEYTYPE.client_pki) {
 			saveBtn.style.display = 'none';
 			exportBtn.style.display = 'inline-block';
@@ -1154,6 +1161,7 @@ const setupKeyGenEvents = function (ui, instance_id, state, appData, uciSaveAppl
 
 			if (rowYears) rowYears.style.display = 'flex';
 			if (rowCn) rowCn.style.display = 'flex';
+			if (yrsEl) yrsEl.value = '5';
 		} else {
 			saveBtn.style.display = 'inline-block';
 			saveBtn.enabled = false;
@@ -1164,6 +1172,7 @@ const setupKeyGenEvents = function (ui, instance_id, state, appData, uciSaveAppl
 				// Show Common Name field for server PKI setups
 				if (rowYears) rowYears.style.display = 'flex';
 				if (rowCn) rowCn.style.display = 'flex';
+				if (yrsEl) yrsEl.value = '10';
 			} else {
 				if (rowYears) rowYears.style.display = 'none';
 				if (rowCn) rowCn.style.display = 'none';

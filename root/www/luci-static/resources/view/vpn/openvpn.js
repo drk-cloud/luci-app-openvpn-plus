@@ -1294,6 +1294,15 @@ const generateServerConfig = async function (appData, newInstanceItem, wizardPar
 		config += '\n# Per-client CCD directory\nclient-config-dir ' + targetCcdDir + '\n';
 	}
 
+	if (wizardParams && wizardParams.strategy !== OPENVPN.STRATEGY.SITETOSITE) {
+		const usersDbPath = getUsersDbPath(id, targetKeyDir);
+		config += '\n# --- User Authentication (MFA: Certificate + Password) ---\n';
+		config += 'script-security 2\n';
+		config += 'auth-user-pass-verify "' + CFG.LIBEXEC.luci_app_openvpn_plus + ' authverify" via-file\n';
+		config += 'auth-gen-token 43200\n';
+		config += 'setenv authusers ' + usersDbPath + '\n';
+	}
+
 	if (displayName) {
 		config = config.replace(CFG.CONF.modern_vpn_server, CFG.CONF.modern_vpn_server + ' #' + instNum + ' (' + displayName + ')');
 	} else {
@@ -1624,13 +1633,140 @@ const extractCertExpiryDate = async function (certContent, instance_id, appData)
 	return '-';
 };
 
-const registerMobileClientForApp = async function (instance_id, keyDir, cn, pkiPayload, tlsPayload, appData) {
+const getUsersDbPath = function (instance_id, keyDir) {
+	if (keyDir && keyDir !== CFG.FILE.dir_keys) {
+		return keyDir + 'users.db';
+	}
+	return CFG.FILE.dir_cfg + instance_id + '.users.db';
+};
+
+const generateHexSalt = function () {
+	if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+		const arr = new Uint8Array(12);
+		window.crypto.getRandomValues(arr);
+		return Array.from(arr, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+	}
+	return Math.random().toString(16).slice(2) + Date.now().toString(16);
+};
+
+const loadUsersAuthMap = async function (instance_id, keyDir) {
+	const map = {};
+	try {
+		const raw = await secureReadFile(getUsersDbPath(instance_id, keyDir));
+		if (!raw) return map;
+		raw.split('\n').forEach(function (line) {
+			const trim = line.trim();
+			if (!trim) return;
+			const parts = trim.split('|');
+			if (parts.length >= 3 && parts[0]) {
+				map[parts[0]] = true;
+			}
+		});
+	} catch {}
+	return map;
+};
+
+const setClientPassword = async function (instance_id, keyDir, cn, plainPassword) {
+	const salt = generateHexSalt();
+	const hash = await sha256sum(salt + ':' + String(plainPassword));
+	if (!hash || hash === 'ERROR') {
+		throw new Error('Failed to compute password hash.');
+	}
+	const dbPath = getUsersDbPath(instance_id, keyDir);
+	const raw = await secureReadFile(dbPath);
+	const lines = raw ? raw.split('\n').filter(function (l) {
+		const t = l.trim();
+		return t && t.split('|')[0] !== cn;
+	}) : [];
+	lines.push(cn + '|' + salt + '|' + hash);
+	await secureWriteFile(dbPath, lines.join('\n') + '\n');
+	document.dispatchEvent(new CustomEvent('ovpn-clients-updated', { detail: { instanceId: instance_id } }));
+};
+
+const openSetClientPasswordModal = function (instance_id, keyDir, cn) {
+	const passInput = E('input', {
+		'type': 'password',
+		'class': 'cbi-input-text',
+		'placeholder': _('Enter new password (min 4 chars)'),
+		'style': 'width:100%; font-family:var(--font-monospace, monospace); font-weight:bold;'
+	});
+	const toggleBtn = E('button', {
+		'class': 'cbi-button cbi-button-neutral',
+		'style': 'padding:0 10px; font-weight:bold;',
+		'click': function (ev) {
+			ev.preventDefault();
+			passInput.type = (passInput.type === 'password') ? 'text' : 'password';
+		}
+	}, ['*']);
+	const errNode = E('div', {
+		'style': 'display:none; margin-top:8px; padding:8px; border-left:4px solid var(--error-color-high, #f62b12); background:color-mix(in srgb, var(--error-color-high, #f62b12) 12%, transparent); font-size:12px; font-weight:bold;'
+	});
+	const savePassBtn = E('button', { 'class': 'cbi-button cbi-button-save important', 'style': 'margin-right:10px;' }, TXT.BTN.save_config);
+	const cancelBtn = E('button', { 'class': 'cbi-button cbi-button-neutral' }, TXT.BTN.cancel);
+
+	passInput.addEventListener('input', function () {
+		passInput.classList.remove('cbi-input-invalid');
+		errNode.style.display = 'none';
+	});
+	cancelBtn.addEventListener('click', L.ui.hideModal);
+
+	savePassBtn.addEventListener('click', async function (ev) {
+		ev.preventDefault();
+		const rawPass = String(passInput.value || '').replace(/[\r\n]/g, '');
+		if (rawPass.length < 4) {
+			passInput.classList.add('cbi-input-invalid');
+			errNode.textContent = ICON.ERROR + _('Password must be at least 4 characters.');
+			errNode.style.display = 'block';
+			passInput.focus();
+			return;
+		}
+		savePassBtn.disabled = true;
+		savePassBtn.textContent = TXT.BTN.saving;
+		try {
+			await setClientPassword(instance_id, keyDir, cn, rawPass);
+			L.ui.hideModal();
+			L.ui.addNotification(null, E('p', {}, ICON.SUCCESS + ' ' + _('Password updated for ') + cn + _('. Existing .ovpn profile works immediately.')), 'info');
+		} catch (err) {
+			savePassBtn.disabled = false;
+			savePassBtn.textContent = TXT.BTN.save_config;
+			errNode.textContent = ICON.ERROR + err.message;
+			errNode.style.display = 'block';
+		}
+	});
+
+	L.ui.showModal(ICON.SHIELD + ' ' + _('Set / Change Client Password: ') + cn, [
+		E('div', { 'class': 'cbi-map' }, [
+			E('div', { 'class': 'cbi-section' }, [
+				E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, _('Username (CN)')),
+					E('div', { 'class': 'cbi-value-field', 'style': 'font-family:monospace; font-weight:bold; padding-top:6px;' }, cn)
+				]),
+				E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, _('New Password')),
+					E('div', { 'class': 'cbi-value-field' }, [
+						E('div', { 'style': 'display:flex; gap:6px;' }, [passInput, toggleBtn]),
+						errNode
+					])
+				]),
+				E('div', { 'style': 'text-align:right; margin-top:15px; border-top:1px solid var(--border-color-medium, #cbd5e1); padding-top:12px;' }, [
+					savePassBtn, cancelBtn
+				])
+			])
+		])
+	]);
+	passInput.focus();
+};
+
+const registerMobileClientForApp = async function (instance_id, keyDir, cn, pkiPayload, tlsPayload, appData, clientPassword) {
 	const paths = getClientAssetPaths(instance_id, keyDir, cn);
 	await Promise.all([
 		secureWriteFile(paths.crt, String(pkiPayload.cert || '').trim() + '\n'),
 		secureWriteFile(paths.key, String(pkiPayload.key || '').trim() + '\n'),
 		secureWriteFile(paths.tls, String(tlsPayload || '').trim() + '\n')
 	]);
+	if (clientPassword && String(clientPassword).length >= 4) {
+		await setClientPassword(instance_id, keyDir, cn, clientPassword);
+	}
 	const expiresAt = await extractCertExpiryDate(pkiPayload.cert, instance_id, appData);
 	const createdAt = formatFullDate(new Date());
 	const list = await loadClientRegistry(instance_id, keyDir);
@@ -1658,6 +1794,15 @@ const deleteMobileClients = async function (instance_id, keyDir, cnList) {
 		} else {
 			kept.push(item);
 		}
+	}
+	const dbPath = getUsersDbPath(instance_id, keyDir);
+	const rawDb = await secureReadFile(dbPath);
+	if (rawDb) {
+		const keptDb = rawDb.split('\n').filter(function (l) {
+			const u = l.trim().split('|')[0];
+			return u && targets.indexOf(u.toLowerCase()) === -1;
+		});
+		remPromises.push(secureWriteFile(dbPath, keptDb.length ? (keptDb.join('\n') + '\n') : ''));
 	}
 	await Promise.all(remPromises);
 	await saveClientRegistry(instance_id, keyDir, kept);
@@ -1740,6 +1885,11 @@ const compileOvpnProfileText = async function (cname, targetHost, targetPort, pr
 		}
 
 		ovpn += '\n' + 'setenv client-cname ' + cname + '\n\n';
+
+		if (cryptoAssets && cryptoAssets.conf && /^\s*auth-user-pass-verify\b/m.test(cryptoAssets.conf)) {
+			ovpn += '# MFA: Use your client Common Name (' + cname + ') as Username\n';
+			ovpn += 'auth-user-pass\n\n';
+		}
 
 		if (cryptoAssets.ca) {
 			const rawCa = cryptoAssets.ca.trim();
@@ -2850,11 +3000,44 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 		'style': 'width:100%; font-weight:bold;',
 		'placeholder': TXT.MSG.placeholder_cn_mobile
 	});
+	const passInput = E('input', {
+		'type': 'password',
+		'class': 'cbi-input-text',
+		'style': 'flex:1; font-weight:bold; font-family:var(--font-monospace, monospace);',
+		'placeholder': _('Password (required, min 4 chars)')
+	});
+	const passEyeBtn = E('button', {
+		'class': 'cbi-button cbi-button-neutral',
+		'style': 'padding:0 10px; font-weight:bold;',
+		'click': function (ev) {
+			ev.preventDefault();
+			passInput.type = (passInput.type === 'password') ? 'text' : 'password';
+		}
+	}, ['*']);
+	const passRow = E('div', { 'style': 'margin-top:10px;' }, [
+		E('label', { 'style': 'display:block; font-size:12px; font-weight:bold; margin-bottom:4px;' }, _('Client Password (MFA, required):')),
+		E('div', { 'style': 'display:flex; gap:6px;' }, [passInput, passEyeBtn])
+	]);
+	const yearsSelect = E('select', { 'class': 'cbi-input-select', 'style': 'width:100%;' }, [
+		E('option', { 'value': '1' }, _('1 Year')),
+		E('option', { 'value': '2' }, _('2 Years')),
+		E('option', { 'value': '3' }, _('3 Years')),
+		E('option', { 'value': '5', 'selected': 'selected' }, _('5 Years (Default)')),
+		E('option', { 'value': '10' }, _('10 Years'))
+	]);
+	const yearsRow = E('div', { 'style': 'margin-top:10px;' }, [
+		E('label', { 'style': 'display:block; font-size:12px; font-weight:bold; margin-bottom:4px;' }, _('Certificate Validity:')),
+		yearsSelect
+	]);
 	const dupErrorBox = E('div', {
 		'style': 'display:none; margin-top:8px; padding:8px 10px; border-radius:4px; border-left:4px solid var(--error-color-high, #f62b12); background:color-mix(in srgb, var(--error-color-high, #f62b12) 12%, transparent); font-size:12px; font-weight:bold;'
 	});
 	cnInput.addEventListener('input', function () {
 		cnInput.classList.remove('cbi-input-invalid');
+		dupErrorBox.style.display = 'none';
+	});
+	passInput.addEventListener('input', function () {
+		passInput.classList.remove('cbi-input-invalid');
 		dupErrorBox.style.display = 'none';
 	});
 
@@ -2897,6 +3080,8 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 			const targetCn = val.substring(9);
 			const meta = existingClients.find(function (x) { return x && x.cn === targetCn; }) || {};
 			cnInput.style.display = 'none';
+			passRow.style.display = 'none';
+			yearsRow.style.display = 'none';
 			deleteChecklistBox.style.display = 'none';
 			if (descNode) descNode.style.display = 'none';
 			existingInfoBox.innerHTML = '<strong>' + ICON.MOBILE + ' ' + targetCn + '</strong><br/>' +
@@ -2906,6 +3091,8 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 			modalConfirmBtn.textContent = TXT.INFO.export_profile + '\u00A0\u00A0' + ICON.DOWNLOAD;
 		} else if (val === 'delete_existing_clients') {
 			cnInput.style.display = 'none';
+			passRow.style.display = 'none';
+			yearsRow.style.display = 'none';
 			existingInfoBox.style.display = 'none';
 			if (descNode) descNode.style.display = 'none';
 			deleteChecklistBox.style.display = 'block';
@@ -2913,6 +3100,8 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 			modalConfirmBtn.disabled = !delCheckboxes.some(function (x) { return x.checked; });
 		} else if (val === 'backup_server_profile') {
 			cnInput.style.display = 'none';
+			passRow.style.display = 'none';
+			yearsRow.style.display = 'none';
 			existingInfoBox.style.display = 'none';
 			deleteChecklistBox.style.display = 'none';
 			if (descNode) descNode.style.display = 'none';
@@ -2921,6 +3110,8 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 			existingInfoBox.style.display = 'none';
 			deleteChecklistBox.style.display = 'none';
 			cnInput.style.display = 'block';
+			passRow.style.display = 'block';
+			yearsRow.style.display = 'block';
 			if (descNode) descNode.style.display = 'block';
 			modalConfirmBtn.textContent = TXT.BTN.next + ' ' + ICON.ARROW;
 		}
@@ -2947,6 +3138,8 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 					E('div', { 'class': 'cbi-value-field', 'style': 'width:100%; margin:0; padding:0;' }, [
 						existingInfoBox,
 						cnInput,
+						passRow,
+						yearsRow,
 						dupErrorBox,
 						deleteChecklistBox,
 						statusFeedbackNode
@@ -3028,12 +3221,24 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 			return;
 		}
 
+		const rawPass = String(passInput.value || '').replace(/[\r\n]/g, '');
+		if (rawPass.length < 4) {
+			passInput.classList.add('cbi-input-invalid');
+			dupErrorBox.textContent = ICON.ERROR + _('Password is required (minimum 4 characters).');
+			dupErrorBox.style.display = 'block';
+			passInput.focus();
+			return;
+		}
+		const chosenYears = yearsSelect.value || '5';
+
 		finalizedCnName = cleanCn;
 		const descNode = document.getElementById('mobile-description-node');
 		if (descNode) { descNode.style.display = 'none'; }
 
 		selectDropdown.style.display = 'none';
 		cnInput.style.display = 'none';
+		passRow.style.display = 'none';
+		yearsRow.style.display = 'none';
 		dupErrorBox.style.display = 'none';
 		modalConfirmBtn.disabled = true;
 		modalConfirmBtn.textContent = ICON.LOADING + ' ' + TXT.BTN.processing;
@@ -3041,7 +3246,7 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 		statusFeedbackNode.style.display = 'block';
 
 		// Step 1: Run the standard Asynchronous Client Certificate generation pipeline
-		appData.keygenClass.executeAsynchronousKeyGen(nextId, appData.keygenClass.KEYTYPE.client_pki, appData.keygenClass.KEYTYPE.rsa2048_ec, appData.keygenClass.KEYTYPE.y100, finalizedCnName, '', statusFeedbackNode, secureFileCallbacks, function (keygenSuccess, pkiPayload) {
+		appData.keygenClass.executeAsynchronousKeyGen(nextId, appData.keygenClass.KEYTYPE.client_pki, appData.keygenClass.KEYTYPE.rsa2048_ec, chosenYears, finalizedCnName, '', statusFeedbackNode, secureFileCallbacks, function (keygenSuccess, pkiPayload) {
 			if (!keygenSuccess || !pkiPayload) {
 				modalCancelBtn.style.display = 'inline-block';
 				modalConfirmBtn.disabled = false;
@@ -3061,7 +3266,7 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 					return;
 				}
 
-				await registerMobileClientForApp(instance_id, activeKeyDir, finalizedCnName, pkiPayload, tlsPayload, appData);
+				await registerMobileClientForApp(instance_id, activeKeyDir, finalizedCnName, pkiPayload, tlsPayload, appData, rawPass);
 
 				// Pack all 5 crypto components cleanly into the finalized delivery bundle
 				forgedAssetsBundle = Object.assign({}, SERVER_FILES_TEMPLATE, {
@@ -4830,7 +5035,7 @@ const renderPortAlertBox = function (instObj, role, appData) {
 /**
  * Renders the configuration box for a single OpenVPN instance
  */
-const renderIssuedClientsBox = function (instance_id, instObj, displayId, keyDir, appData) {
+const renderIssuedClientsBox = function (instance_id, instObj, displayId, keyDir, appData, confContent, onEnableMfa) {
 	const contentContainer = E('div', { 'style': 'display:none; margin-top:8px;' });
 	const summaryLine = E('div', {
 		'style': 'width:100%; display:block; font-size:11px; font-family:var(--font-monospace, monospace); color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff); padding:4px 5px; margin-bottom:6px; white-space:normal; word-break:break-all;'
@@ -4841,20 +5046,42 @@ const renderIssuedClientsBox = function (instance_id, instObj, displayId, keyDir
 	const addNewBtn = E('button', {
 		'class': 'btn cbi-button cbi-button-add',
 		'style': 'margin-top:8px; font-weight:bold;'
-	}, ICON.PLUS + _('Issue New Client'));
+	}, ICON.PLUS + _('Issue New / Export Client'));
 	addNewBtn.addEventListener('click', function (ev) {
 		ev.preventDefault();
-		downloadClientOvpnProfile(instance_id, instObj, displayId, appData, false, { forceCreateMode: true });
+		downloadClientOvpnProfile(instance_id, instObj, displayId, appData, false, { forceCreateMode: false });
 	});
 
+	const hasUserAuth = /^\s*auth-user-pass-verify\b/m.test(String(confContent || ''));
+
 	const reloadTable = async function () {
-		const list = await loadClientRegistry(instance_id, keyDir);
+		const [list, authMap] = await Promise.all([
+			loadClientRegistry(instance_id, keyDir),
+			loadUsersAuthMap(instance_id, keyDir)
+		]);
 		legendTitleText.textContent = _('Issued Clients (') + list.length + ')';
 		contentContainer.innerHTML = '';
 
+		if (!hasUserAuth && typeof onEnableMfa === 'function') {
+			const enableMfaBtn = E('button', {
+				'class': 'btn cbi-button cbi-button-action important',
+				'style': 'margin-left:10px;'
+			}, ICON.SHIELD + _('Enable Password Auth (MFA)'));
+			enableMfaBtn.addEventListener('click', function (ev) {
+				ev.preventDefault();
+				onEnableMfa();
+			});
+			contentContainer.appendChild(E('div', {
+				'style': 'margin-bottom:10px; padding:8px 10px; border-left:4px solid var(--warn-color-high, #efbd0b); background:color-mix(in srgb, var(--warn-color-high, #efbd0b) 15%, transparent); font-size:12px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;'
+			}, [
+				E('span', {}, ICON.WARNING + _('Server password verification (MFA) is not enabled in config yet.')),
+				enableMfaBtn
+			]));
+		}
+
 		if (list.length === 0) {
 			summaryLine.textContent = ICON.POINT + _('No mobile clients issued yet.');
-			contentContainer.appendChild(E('div', { 'style': 'font-style:italic; font-size:12px; padding:6px 0; color:var(--text-color-medium, #71717a);' }, _('No clients issued yet. Click "Issue New Client" below.')));
+			contentContainer.appendChild(E('div', { 'style': 'font-style:italic; font-size:12px; padding:6px 0; color:var(--text-color-medium, #71717a);' }, _('No clients issued yet. Click "Issue New / Export Client" below.')));
 			contentContainer.appendChild(addNewBtn);
 			return;
 		}
@@ -4865,6 +5092,17 @@ const renderIssuedClientsBox = function (instance_id, instObj, displayId, keyDir
 
 		const tbody = E('tbody');
 		list.forEach(function (item) {
+			const hasPass = Boolean(authMap[item.cn]);
+			const passBadge = hasPass
+				? E('span', { 'style': 'color:var(--success-color-high, #00ac59); font-weight:bold; font-size:12px;' }, ICON.CHECK + _('Set'))
+				: E('span', { 'style': 'color:var(--warn-color-high, #eab308); font-weight:bold; font-size:12px;' }, ICON.WARNING + _('Not set'));
+
+			const passBtn = E('button', { 'class': 'btn cbi-button cbi-button-action', 'style': 'margin-right:6px;' }, _('Password'));
+			passBtn.addEventListener('click', function (ev) {
+				ev.preventDefault();
+				openSetClientPasswordModal(instance_id, keyDir, item.cn);
+			});
+
 			const expBtn = E('button', { 'class': 'btn cbi-button cbi-button-positive', 'style': 'margin-right:6px;' }, ICON.DOWNLOAD + _('Export / QR'));
 			expBtn.addEventListener('click', function (ev) {
 				ev.preventDefault();
@@ -4883,7 +5121,8 @@ const renderIssuedClientsBox = function (instance_id, instObj, displayId, keyDir
 				E('td', { 'style': 'font-family:monospace; font-weight:bold;' }, [ICON.MOBILE + ' ' + item.cn]),
 				E('td', { 'style': 'font-family:monospace; font-size:12px;' }, item.createdAt || '-'),
 				E('td', { 'style': 'font-family:monospace; font-size:12px;' }, item.expiresAt || '-'),
-				E('td', { 'style': 'text-align:right; white-space:nowrap;' }, [expBtn, delBtn])
+				E('td', {}, passBadge),
+				E('td', { 'style': 'text-align:right; white-space:nowrap;' }, [passBtn, expBtn, delBtn])
 			]));
 		});
 
@@ -4893,6 +5132,7 @@ const renderIssuedClientsBox = function (instance_id, instObj, displayId, keyDir
 					E('th', { 'class': 'cbi-section-table-cell' }, _('Client (CN)')),
 					E('th', { 'class': 'cbi-section-table-cell' }, _('Issued')),
 					E('th', { 'class': 'cbi-section-table-cell' }, _('Expires')),
+					E('th', { 'class': 'cbi-section-table-cell' }, _('Password')),
 					E('th', { 'class': 'cbi-section-table-cell', 'style': 'text-align:right;' }, _('Actions'))
 				])
 			]),
@@ -5144,7 +5384,19 @@ const renderInstanceBox = function (s, idx, appData) {
 
 			((isManualFw && confContent.indexOf('<ca>') !== -1)) ? '' : renderKeysBox(instance_id, displayId, role, ovpnProfileBtn, keygenBackupBtn, appData, keyDir),
 
-			showIssuedClientsBox ? renderIssuedClientsBox(instance_id, instObj, displayId, keyDir, appData) : '',
+			showIssuedClientsBox ? renderIssuedClientsBox(instance_id, instObj, displayId, keyDir, appData, confContent, function () {
+				let curText = sanitizeInputText(txtArea.value);
+				if (!/^\s*script-security\b/m.test(curText)) curText += '\nscript-security 2';
+				if (!/^\s*auth-user-pass-verify\b/m.test(curText)) {
+					curText += '\n\n# --- User Authentication (MFA: Certificate + Password) ---\n';
+					curText += 'auth-user-pass-verify "' + CFG.LIBEXEC.luci_app_openvpn_plus + ' authverify" via-file\n';
+					curText += 'auth-gen-token 43200\n';
+					curText += 'setenv authusers ' + getUsersDbPath(instance_id, keyDir) + '\n';
+				}
+				txtArea.value = curText.trim() + '\n';
+				const freshOriginalText = sectionRootNode.getAttribute('data-original-content') || '';
+				handleInstanceSave(instance_id, instObj, role, txtArea, saveBtn, cNotice, freshOriginalText, sectionRootNode, appData);
+			}) : '',
 
 			renderConfigEditor(instance_id, txtArea, saveBtn),
 
@@ -5306,8 +5558,8 @@ openKeygenModal = true;
 			uciSaveApplyRestart: uciSaveApplyRestart,
 			createInstance: createInstance,
 			importBackupInstance: importBackupInstance,
-			registerMobileClient: function (instId, keyDir, cn, pkiPayload, tlsPayload) {
-				return registerMobileClientForApp(instId, keyDir, cn, pkiPayload, tlsPayload, appData);
+			registerMobileClient: function (instId, keyDir, cn, pkiPayload, tlsPayload, clientPass) {
+				return registerMobileClientForApp(instId, keyDir, cn, pkiPayload, tlsPayload, appData, clientPass);
 			}
 		});
 		appData.keygenClass.openAutomatedPostKeyGenModal(newInstanceItem, appData, wizardParams, callbacks, optionalShowBtnCancel);
@@ -5761,6 +6013,18 @@ const syncInstanceFirewallRule = async function (instance_id, instObj, role, cus
 		safeUciSet(CFG.CMD.firewall, fwForwardVpnSection, 'dest', 'lan');
 		safeUciSet(CFG.CMD.firewall, fwForwardVpnSection, 'enabled', '1');
 
+		// Configure forwarding from VPN zone to WAN when Full Tunnel (redirect-gateway) is active
+		const fwForwardWanSection = 'openvpn_fwd_wan_' + instance_id;
+		const isFullTunnel = (role === OPENVPN.ROLE.SERVER && !serverSiteToSite && /^\s*push\s+"redirect-gateway\b/m.test(String(conf || '')));
+		if (isFullTunnel) {
+			safeUciAdd(CFG.CMD.firewall, 'forwarding', fwForwardWanSection);
+			safeUciSet(CFG.CMD.firewall, fwForwardWanSection, 'src', zoneName);
+			safeUciSet(CFG.CMD.firewall, fwForwardWanSection, 'dest', 'wan');
+			safeUciSet(CFG.CMD.firewall, fwForwardWanSection, 'enabled', '1');
+		} else {
+			safeUciRemove(CFG.CMD.firewall, fwForwardWanSection);
+		}
+
 		// Only save and request a firewall reload if changes were actually detected
 		if (hasChanges === true) {
 			L.uci.save();
@@ -5804,6 +6068,7 @@ const removeInstanceFirewallRule = function (instance_id) {
 	safeUciRemove(CFG.CMD.firewall, CFG.ID.fw_openvpn_zone + instance_id);
 	safeUciRemove(CFG.CMD.firewall, CFG.ID.fw_openvpn_fwd_lan + instance_id);
 	safeUciRemove(CFG.CMD.firewall, CFG.ID.fw_openvpn_fwd_vpn + instance_id);
+	safeUciRemove(CFG.CMD.firewall, 'openvpn_fwd_wan_' + instance_id);
 
 	// Delete nft files if they exist
 	secureRemoveFile(CFG.FILE.dir_cfg + instance_id + '.nft');

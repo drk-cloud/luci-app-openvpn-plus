@@ -1139,13 +1139,24 @@ const loadSystemTelemetry = async function (appData) {
 /**
  * Calculates a unique IPv4 server subnet string from the instance placement number
  */
-const getServerSubnetFromInstNum = function (instNum) {
+const getServerSubnetFromInstNum = function (instNum, appData) {
+	const usedSubnets = {};
+	if (appData && Array.isArray(appData.instances)) {
+		appData.instances.forEach(function (inst) {
+			if (inst && inst.confContent) {
+				const sm = inst.confContent.match(/^\s*server\s+(\S+)/m);
+				if (sm && sm[1]) usedSubnets[sm[1]] = true;
+			}
+		});
+	}
 	const ipSegments = OPENVPN.IPv4.SUBNET_SERVER.split('.');
-	// Increment the second segment (the 8 inside 10.8.0.0) correctly
-	const calculatedOctet = parseInt(ipSegments[1], 10) - 1 + parseInt(instNum, 10);
-	if (calculatedOctet > 0 && calculatedOctet <= 254) {
-		ipSegments[1] = String(calculatedOctet);
-		return ipSegments.join('.');
+	let calculatedOctet = parseInt(ipSegments[1], 10) - 1 + parseInt(instNum, 10);
+	while (calculatedOctet <= 254) {
+		const candidate = ipSegments[0] + '.' + String(calculatedOctet) + '.' + ipSegments[2] + '.' + ipSegments[3];
+		if (!usedSubnets[candidate]) {
+			return candidate;
+		}
+		calculatedOctet++;
 	}
 	return OPENVPN.IPv4.SUBNET_SERVER;
 };
@@ -1269,7 +1280,7 @@ const generateServerConfig = async function (appData, newInstanceItem, wizardPar
 	newInstanceItem.port = chosenPort;
 
 	// Calculate unique server subnets using helper functions
-	const targetIpv4Subnet = getServerSubnetFromInstNum(instNum);
+	const targetIpv4Subnet = getServerSubnetFromInstNum(instNum, appData);
 	const targetIpv6Subnet = getServerIpv6SubnetFromInstNum(instNum);
 	const optimalDataCipherAES = await checkOptimalDataCipherAES();
 
@@ -4415,19 +4426,35 @@ const refreshStatusBoxCallback = function (ovpnNewState, tooltip, appData) {
  * Finds the lowest available instance number starting from 1
  */
 const getNextInstanceNumber = function (appData) {
-	// 1. Extract all existing numbers into an array
 	const existingNumbers = [];
 
 	if (appData.ovpnUciSections && appData.ovpnUciSections.length > 0) {
 		appData.ovpnUciSections.forEach(function (section) {
-			const numMatch = section['.name'].match(/\d+$/);
+			const name = section['.name'] || '';
+			const numMatch = name.match(/\d+$/);
 			if (numMatch) {
 				existingNumbers.push(parseInt(numMatch[0], 10));
+			}
+			const uciDev = L.uci.get(CFG.CMD.openvpn, name, 'devname') || '';
+			const devMatch = uciDev.match(/^tun(\d+)$/i);
+			if (devMatch) {
+				const n = parseInt(devMatch[1], 10) + 1;
+				if (n < 50) existingNumbers.push(n);
+			}
+		});
+	}
+	if (Array.isArray(appData.instances)) {
+		appData.instances.forEach(function (inst) {
+			if (inst && inst.devName) {
+				const m = String(inst.devName).match(/^tun(\d+)$/i);
+				if (m) {
+					const n = parseInt(m[1], 10) + 1;
+					if (n < 50) existingNumbers.push(n);
+				}
 			}
 		});
 	}
 
-	// 2. Loop from 1 upwards and return the first number that is not in the array
 	let checkNum = 1;
 	while (existingNumbers.indexOf(checkNum) !== -1) {
 		checkNum++;

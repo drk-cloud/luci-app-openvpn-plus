@@ -116,7 +116,6 @@ const INSTANCE_TEMPLATE = Object.freeze({
 	floodGuard: false,
 	serverSiteToSite: false,
 	cipher: '-',
-	mgmtPort: 0,
 	localIp: '0.0.0.0',
 	remoteClient: '-',
 	remoteSubnets: null,
@@ -1233,8 +1232,6 @@ devName = devMatch[1];
 	}
 
 	inst.useLogFilter = inst.confContent.match(/setenv\s+logfilter\s+on/i) ? true : false;
-	const mgmtMatch = inst.confContent.match(/^\s*management\s+127\.0\.0\.1\s+(\d+)/m);
-	inst.mgmtPort = mgmtMatch ? (parseInt(mgmtMatch[1], 10) || 0) : 0;
 
 	for (var i = 0; i < lines.length; i++) {
 		var cleanLine = lines[i].trim();
@@ -1471,7 +1468,7 @@ const readInstanceStatus = async function (ovpnUciSections, instancesObj, system
 /**
  * Renders the remote node network column context based on instance roles
  */
-const renderRemoteNode = function (role, isRunning, connectedClients, protoStr, netstat, inst) {
+const renderRemoteNode = function (role, isRunning, connectedClients, protoStr, netstat) {
 	if (!isRunning) {
 		return E('span', { 'style': 'color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff);' }, '-');
 	}
@@ -1512,29 +1509,7 @@ const renderRemoteNode = function (role, isRunning, connectedClients, protoStr, 
 				'style': 'display: block; font-size: 11px; color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff); margin-top: 0px;'
 			}, [
 				remoteName + ': ',
-				E('strong', { 'style': 'color: var(--success-color-high, #10b981); font-weight: bold;' }, client.commonName),
-				(role === OPENVPN.ROLE.SERVER && inst && inst.mgmtPort > 0) ? E('button', {
-					'class': 'btn cbi-button cbi-button-remove',
-					'style': 'margin-left:8px; padding:1px 6px; font-size:10px; line-height:1.3;',
-					'click': async function (ev) {
-						ev.preventDefault();
-						const btn = ev.currentTarget;
-						const killTarget = (displayAddress && displayAddress.indexOf(':') !== -1) ? displayAddress : client.commonName;
-						if (!window.confirm(_('Disconnect client "') + client.commonName + '" (' + killTarget + ')?')) return;
-						btn.disabled = true;
-						btn.textContent = '...';
-						const res = await luci_app_openvpn_plus(['disconnectclient', inst.id, killTarget, String(inst.mgmtPort)]);
-						if (res && res.indexOf('SUCCESS:') === 0) {
-							btn.textContent = _('Disconnected');
-						} else {
-							btn.disabled = false;
-							btn.textContent = _('Disconnect');
-							if (L.ui && typeof L.ui.addNotification === 'function') {
-								L.ui.addNotification(null, E('p', {}, res || _('Failed to disconnect client')), 'warning');
-							}
-						}
-					}
-				}, _('Disconnect')) : ''
+				E('strong', { 'style': 'color: var(--success-color-high, #10b981); font-weight: bold;' }, client.commonName)
 			]),
 			E('small', {
 				'style': 'display: block; font-size: 11px; color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff); margin-top: 0px;'
@@ -1603,7 +1578,7 @@ const getStatusTable = function (instances, systemUptime, isLiveRefresh, pending
 		const netstat = inst.netstat || { rxBytes: 0, rxPkts: 0, txBytes: 0, txPkts: 0, hasData: false };
 
 		const protoStr = (inst.isRunning && inst.proto) ? inst.proto : '';
-		const remoteIpNode = renderRemoteNode(role, inst.isRunning, inst.connectedClients, protoStr, netstat, inst);
+		const remoteIpNode = renderRemoteNode(role, inst.isRunning, inst.connectedClients, protoStr, netstat);
 
 		const customUciName = L.uci.get(CFG.CMD.openvpn, inst.id, 'displayname') || '';
 		const displayId = customUciName ? customUciName : TXT.INFO.instance_x + inst.instNum;

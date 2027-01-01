@@ -1305,7 +1305,7 @@ const generateServerConfig = async function (appData, newInstanceItem, wizardPar
 		config += '\n# Per-client CCD directory\nclient-config-dir ' + targetCcdDir + '\n';
 	}
 
-	if (wizardParams && wizardParams.strategy !== OPENVPN.STRATEGY.SITETOSITE) {
+	if (wizardParams && wizardParams.requireUserAuth === true && wizardParams.strategy !== OPENVPN.STRATEGY.SITETOSITE) {
 		const usersDbPath = getUsersDbPath(id, targetKeyDir);
 		config += '\n# --- User Authentication (MFA: Certificate + Password) ---\n';
 		config += 'script-security 2\n';
@@ -1684,11 +1684,11 @@ const openCcdEditorModal = async function (instance_id, ccdDir, cn, onSaved) {
 	textArea.focus();
 };
 
-const renderCcdOverridesBox = function (instance_id, confContent, ccdDir, appData) {
+const renderCcdOverridesBox = function (instance_id, confContent, ccdDir, appData, onEnableCcd) {
 	const contentContainer = E('div', { 'style': 'display:none; margin-top:8px;' });
 	const summaryLine = E('div', {
 		'style': 'width:100%; display:block; font-size:11px; font-family:var(--font-monospace, monospace); color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff); padding:4px 5px; margin-bottom:6px; white-space:normal; word-break:break-all;'
-	}, ICON.POINT + ccdDir);
+	}, ICON.POINT + (ccdDir || _('CCD not configured yet')));
 	const toggleArrow = E('span', { 'style': 'margin-right:8px; font-size:11px; cursor:pointer; user-select:none;' }, '▶ ');
 	const legendTitle = E('span', {}, _('Client Overrides (CCD)'));
 
@@ -1701,6 +1701,20 @@ const renderCcdOverridesBox = function (instance_id, confContent, ccdDir, appDat
 	const addCcdBtn = E('button', { 'class': 'btn cbi-button cbi-button-add', 'style': 'font-weight:bold;' }, ICON.PLUS + _('Add / Edit CCD'));
 
 	const reloadCcd = async function () {
+		if (!ccdDir) {
+			legendTitle.textContent = _('Client Overrides (CCD: off)');
+			contentContainer.innerHTML = '';
+			const enBtn = E('button', { 'class': 'btn cbi-button cbi-button-action important' }, ICON.PLUS + _('Enable CCD Directory (/etc/openvpn/') + instance_id + '/ccd)');
+			enBtn.addEventListener('click', function (ev) {
+				ev.preventDefault();
+				if (typeof onEnableCcd === 'function') onEnableCcd();
+			});
+			contentContainer.appendChild(E('div', { 'style': 'display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;' }, [
+				E('span', { 'style': 'font-size:12px; color:var(--text-color-medium, #71717a);' }, _('client-config-dir is not set in server config yet.')),
+				enBtn
+			]));
+			return;
+		}
 		const out = await luci_app_openvpn_plus(['listccd', ccdDir]);
 		const files = (out && !out.startsWith('ERROR:')) ? out.split('\n').map(function (s) { return s.trim(); }).filter(Boolean) : [];
 		legendTitle.textContent = _('Client Overrides (CCD: ') + files.length + ')';
@@ -3194,6 +3208,7 @@ const SERVER_FILES_TEMPLATE = {
 const openMobileExportModal = function (instance_id, nextId, serverAssets, finalHost, triggerStandardExportFlow, appData, displayId, keyDir, clientsList, forceCreateMode) {
 	const existingClients = Array.isArray(clientsList) ? clientsList : [];
 	const activeKeyDir = keyDir || getInstanceKeyDir(instance_id, serverAssets.conf);
+	const serverRequiresAuth = /^\s*auth-user-pass-verify\b/m.test(String(serverAssets.conf || ''));
 
 	const selectDropdown = E('select', { 'class': 'cbi-input-select', 'style': 'width:100%; font-weight:bold; margin-top:10px; margin-bottom:5px;' });
 	existingClients.forEach(function (item) {
@@ -3332,7 +3347,7 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 			existingInfoBox.style.display = 'none';
 			deleteChecklistBox.style.display = 'none';
 			cnInput.style.display = 'block';
-			passRow.style.display = 'block';
+			passRow.style.display = serverRequiresAuth ? 'block' : 'none';
 			yearsRow.style.display = 'block';
 			if (descNode) descNode.style.display = 'block';
 			modalConfirmBtn.textContent = TXT.BTN.next + ' ' + ICON.ARROW;
@@ -3443,8 +3458,8 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 			return;
 		}
 
-		const rawPass = String(passInput.value || '').replace(/[\r\n]/g, '');
-		if (rawPass.length < 4) {
+		const rawPass = serverRequiresAuth ? String(passInput.value || '').replace(/[\r\n]/g, '') : '';
+		if (serverRequiresAuth && rawPass.length < 4) {
 			passInput.classList.add('cbi-input-invalid');
 			dupErrorBox.textContent = ICON.ERROR + _('Password is required (minimum 4 characters).');
 			dupErrorBox.style.display = 'block';
@@ -5273,7 +5288,7 @@ const renderPortAlertBox = function (instObj, role, appData) {
 /**
  * Renders the configuration box for a single OpenVPN instance
  */
-const renderIssuedClientsBox = function (instance_id, instObj, displayId, keyDir, appData, confContent, onEnableMfa) {
+const renderIssuedClientsBox = function (instance_id, instObj, displayId, keyDir, appData, confContent, onToggleMfa, onEnableCcd) {
 	const contentContainer = E('div', { 'style': 'display:none; margin-top:8px;' });
 	const summaryLine = E('div', {
 		'style': 'width:100%; display:block; font-size:11px; font-family:var(--font-monospace, monospace); color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff); padding:4px 5px; margin-bottom:6px; white-space:normal; word-break:break-all;'
@@ -5312,20 +5327,31 @@ const renderIssuedClientsBox = function (instance_id, instObj, displayId, keyDir
 		legendTitleText.textContent = _('Issued Clients (') + list.length + ')';
 		contentContainer.innerHTML = '';
 
-		if (!hasUserAuth && typeof onEnableMfa === 'function') {
-			const enableMfaBtn = E('button', {
-				'class': 'btn cbi-button cbi-button-action important',
-				'style': 'margin-left:10px;'
-			}, ICON.SHIELD + _('Enable Password Auth (MFA)'));
-			enableMfaBtn.addEventListener('click', function (ev) {
-				ev.preventDefault();
-				onEnableMfa();
-			});
+		if (typeof onToggleMfa === 'function' || (!ccdDir && typeof onEnableCcd === 'function')) {
+			const barBtns = [];
+			if (typeof onToggleMfa === 'function') {
+				const mfaBtn = E('button', {
+					'class': hasUserAuth ? 'btn cbi-button cbi-button-neutral' : 'btn cbi-button cbi-button-action important'
+				}, ICON.SHIELD + (hasUserAuth ? _('Disable MFA') : _('Enable Password Auth (MFA)')));
+				mfaBtn.addEventListener('click', function (ev) {
+					ev.preventDefault();
+					onToggleMfa(!hasUserAuth);
+				});
+				barBtns.push(mfaBtn);
+			}
+			if (!ccdDir && typeof onEnableCcd === 'function') {
+				const ccdEnBtn = E('button', { 'class': 'btn cbi-button cbi-button-action' }, ICON.ROUTING + _('Enable CCD'));
+				ccdEnBtn.addEventListener('click', function (ev) {
+					ev.preventDefault();
+					onEnableCcd();
+				});
+				barBtns.push(ccdEnBtn);
+			}
 			contentContainer.appendChild(E('div', {
-				'style': 'margin-bottom:10px; padding:8px 10px; border-left:4px solid var(--warn-color-high, #efbd0b); background:color-mix(in srgb, var(--warn-color-high, #efbd0b) 15%, transparent); font-size:12px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;'
+				'style': 'margin-bottom:10px; padding:8px 10px; border-left:4px solid ' + (hasUserAuth ? 'var(--success-color-high, #00ac59)' : 'var(--primary-color-high, #1976d2)') + '; background:color-mix(in srgb, ' + (hasUserAuth ? 'var(--success-color-high, #00ac59)' : 'var(--primary-color-high, #1976d2)') + ' 10%, transparent); font-size:12px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;'
 			}, [
-				E('span', {}, ICON.WARNING + _('Server password verification (MFA) is not enabled in config yet.')),
-				enableMfaBtn
+				E('span', {}, hasUserAuth ? (ICON.CHECK + _('Password authentication (MFA) is active.')) : (ICON.INFO + _('Certificate-only mode (MFA password is optional / disabled).'))),
+				E('div', { 'style': 'display:flex; gap:6px; flex-wrap:wrap;' }, barBtns)
 			]));
 		}
 
@@ -5624,7 +5650,7 @@ const renderInstanceBox = function (s, idx, appData) {
 		}, [fgCheckbox, E('span', {}, ICON.SHIELD + TXT.FIREWALL.flood_guard)]);
 	}
 
-	const showIssuedClientsBox = (isServerRole && !instObj.serverSiteToSite && !isManualFw);
+	const showIssuedClientsBox = (isServerRole && !instObj.serverSiteToSite);
 
 	// Build the main frame section layout
 	const sectionRootNode = E('div', {
@@ -5650,21 +5676,51 @@ const renderInstanceBox = function (s, idx, appData) {
 
 			((isManualFw && confContent.indexOf('<ca>') !== -1)) ? '' : renderKeysBox(instance_id, displayId, role, ovpnProfileBtn, keygenBackupBtn, appData, keyDir),
 
-			showIssuedClientsBox ? renderIssuedClientsBox(instance_id, instObj, displayId, keyDir, appData, confContent, function () {
+			showIssuedClientsBox ? renderIssuedClientsBox(instance_id, instObj, displayId, keyDir, appData, confContent, function (enableMfa) {
 				let curText = sanitizeInputText(txtArea.value);
-				if (!/^\s*script-security\b/m.test(curText)) curText += '\nscript-security 2';
-				if (!/^\s*auth-user-pass-verify\b/m.test(curText)) {
-					curText += '\n\n# --- User Authentication (MFA: Certificate + Password) ---\n';
-					curText += 'auth-user-pass-verify "' + CFG.LIBEXEC.luci_app_openvpn_plus + ' authverify" via-file\n';
-					curText += 'auth-gen-token 43200\n';
-					curText += 'setenv authusers ' + getUsersDbPath(instance_id, keyDir) + '\n';
+				if (enableMfa) {
+					if (!/^\s*script-security\b/m.test(curText)) curText += '\nscript-security 2';
+					if (!/^\s*auth-user-pass-verify\b/m.test(curText)) {
+						curText += '\n\n# --- User Authentication (MFA: Certificate + Password) ---\n';
+						curText += 'auth-user-pass-verify "' + CFG.LIBEXEC.luci_app_openvpn_plus + ' authverify" via-file\n';
+						curText += 'auth-gen-token 43200\n';
+						curText += 'setenv authusers ' + getUsersDbPath(instance_id, keyDir) + '\n';
+					}
+				} else {
+					curText = curText
+						.replace(/^[ \t]*# --- User Authentication[^\r\n]*\r?\n?/gm, '')
+						.replace(/^[ \t]*auth-user-pass-verify\s+[^\r\n]+\r?\n?/gm, '')
+						.replace(/^[ \t]*auth-gen-token\s+[^\r\n]+\r?\n?/gm, '')
+						.replace(/^[ \t]*setenv\s+authusers\s+[^\r\n]+\r?\n?/gm, '');
+				}
+				txtArea.value = curText.trim() + '\n';
+				const freshOriginalText = sectionRootNode.getAttribute('data-original-content') || '';
+				handleInstanceSave(instance_id, instObj, role, txtArea, saveBtn, cNotice, freshOriginalText, sectionRootNode, appData);
+			}, async function () {
+				await luci_app_openvpn_plus(['mkdirserver', instance_id]);
+				const newCcdDir = '/etc/openvpn/' + instance_id + '/ccd';
+				L.uci.set(CFG.CMD.openvpn, instance_id, 'ccddir', newCcdDir);
+				let curText = sanitizeInputText(txtArea.value);
+				if (!/^\s*client-config-dir\b/m.test(curText)) {
+					curText += '\n\n# Per-client CCD directory\nclient-config-dir ' + newCcdDir + '\n';
 				}
 				txtArea.value = curText.trim() + '\n';
 				const freshOriginalText = sectionRootNode.getAttribute('data-original-content') || '';
 				handleInstanceSave(instance_id, instObj, role, txtArea, saveBtn, cNotice, freshOriginalText, sectionRootNode, appData);
 			}) : '',
 
-			(!showIssuedClientsBox && isServerRole && getInstanceCcdDir(instance_id, confContent)) ? renderCcdOverridesBox(instance_id, confContent, getInstanceCcdDir(instance_id, confContent), appData) : '',
+			(!showIssuedClientsBox && isServerRole) ? renderCcdOverridesBox(instance_id, confContent, getInstanceCcdDir(instance_id, confContent), appData, async function () {
+				await luci_app_openvpn_plus(['mkdirserver', instance_id]);
+				const newCcdDir = '/etc/openvpn/' + instance_id + '/ccd';
+				L.uci.set(CFG.CMD.openvpn, instance_id, 'ccddir', newCcdDir);
+				let curText = sanitizeInputText(txtArea.value);
+				if (!/^\s*client-config-dir\b/m.test(curText)) {
+					curText += '\n\n# Per-client CCD directory\nclient-config-dir ' + newCcdDir + '\n';
+				}
+				txtArea.value = curText.trim() + '\n';
+				const freshOriginalText = sectionRootNode.getAttribute('data-original-content') || '';
+				handleInstanceSave(instance_id, instObj, role, txtArea, saveBtn, cNotice, freshOriginalText, sectionRootNode, appData);
+			}) : '',
 
 			renderConfigEditor(instance_id, txtArea, saveBtn),
 

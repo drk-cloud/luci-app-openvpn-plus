@@ -296,7 +296,8 @@ const WIZARD_PARAMS_TEMPLATE = Object.freeze({
 	keyDir: '',
 	ccdDir: '',
 	initialClients: null,
-	serverCertYears: '10'
+	serverCertYears: '10',
+	requireUserAuth: false
 });
 
 
@@ -1292,6 +1293,7 @@ const createServerInstance = async function (scenarioSelect, elements, protoSele
 		ccdDir: '/etc/openvpn/' + customServerId + '/ccd',
 		initialClients: Array.isArray(activeSubParams.initialClients) ? activeSubParams.initialClients : [],
 		serverCertYears: activeSubParams.serverCertYears || '10',
+		requireUserAuth: Boolean(activeSubParams.requireUserAuth),
 		role: OPENVPN.ROLE.SERVER,
 		port: internalPortVal,
 		portExtern: activeSubParams.isApMode ? externalPortVal : internalPortVal,
@@ -1340,6 +1342,13 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 		E('option', { 'value': '5' }, _('5 Years')),
 		E('option', { 'value': '10', 'selected': 'selected' }, _('10 Years (Default)'))
 	]);
+
+	const requireAuthCb = E('input', {
+		'type': 'checkbox',
+		'id': 'wizard_require_mfa_cb',
+		'checked': 'checked',
+		'style': 'width:16px; height:16px; margin:0 8px 0 0; cursor:pointer;'
+	});
 
 	const initialClients = [];
 	const clientInput = E('input', {
@@ -1407,7 +1416,7 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 			clientsTbody.appendChild(E('tr', { 'class': 'cbi-section-table-row' }, [
 				E('td', { 'style': 'font-family:monospace; font-weight:bold;' }, [ICON.PHONE + item.cn]),
 				E('td', { 'style': 'font-family:monospace;' }, [item.years + ' ' + _('y')]),
-				E('td', { 'style': 'font-family:monospace;' }, ['******']),
+				E('td', { 'style': 'font-family:monospace;' }, [item.password ? '******' : '-']),
 				E('td', { 'style': 'text-align:right;' }, [delBtn])
 			]));
 		});
@@ -1420,6 +1429,20 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 	clientPassInput.addEventListener('input', function () {
 		clientPassInput.classList.remove('cbi-input-invalid');
 		clientErrNode.style.display = 'none';
+	});
+
+	requireAuthCb.addEventListener('change', function () {
+		if (requireAuthCb.checked) {
+			clientPassInput.disabled = false;
+			passToggleBtn.disabled = false;
+			clientPassInput.placeholder = _('Password (required, min 4 chars)');
+		} else {
+			clientPassInput.disabled = true;
+			passToggleBtn.disabled = true;
+			clientPassInput.value = '';
+			clientPassInput.classList.remove('cbi-input-invalid');
+			clientPassInput.placeholder = _('Password disabled (cert-only)');
+		}
 	});
 
 	addClientBtn.addEventListener('click', function (ev) {
@@ -1435,9 +1458,9 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 			clientErrNode.style.display = 'block';
 			return;
 		}
-		if (rawPass.length < 4) {
+		if (requireAuthCb.checked && rawPass.length < 4) {
 			clientPassInput.classList.add('cbi-input-invalid');
-			clientErrNode.textContent = ICON.WARNING + _('Password is required (minimum 4 characters).');
+			clientErrNode.textContent = ICON.WARNING + _('Password is required when MFA is enabled (minimum 4 characters).');
 			clientErrNode.style.display = 'block';
 			clientPassInput.focus();
 			return;
@@ -1475,6 +1498,18 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 		E('div', { 'class': 'cbi-value' }, [
 			E('label', { 'class': 'cbi-value-title' }, _('Server / CA Validity')),
 			E('div', { 'class': 'cbi-value-field' }, [serverYearsSelect])
+		]),
+		E('div', { 'class': 'cbi-value' }, [
+			E('label', { 'class': 'cbi-value-title' }, _('User Authentication')),
+			E('div', { 'class': 'cbi-value-field' }, [
+				E('label', { 'for': 'wizard_require_mfa_cb', 'style': 'display:inline-flex; align-items:center; cursor:pointer; font-weight:bold;' }, [
+					requireAuthCb,
+					E('span', {}, _('Require Username / Password (MFA)'))
+				]),
+				E('div', { 'class': 'cbi-value-description', 'style': 'margin-top:4px; color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff);' },
+					_('Optional: uncheck for certificate-only access without passwords.')
+				)
+			])
 		]),
 		E('div', { 'class': 'cbi-value', 'style': 'margin-top:12px; padding-top:12px; border-top:1px dashed var(--border-color-medium, #cbd5e1);' }, [
 			E('label', { 'class': 'cbi-value-title' }, _('Initial Clients (Optional)')),
@@ -1518,6 +1553,7 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 				strategy: radioRedirect.checked ? OPENVPN.STRATEGY.REDIRECT : OPENVPN.STRATEGY.STANDARD,
 				isApMode: portForwardingAlert.isAlertActive(),
 				serverCertYears: serverYearsSelect.value || '10',
+				requireUserAuth: requireAuthCb.checked,
 				initialClients: initialClients.slice()
 			};
 		}

@@ -148,7 +148,7 @@ const TXT = {
 		ca: _('Certification Authority'),
 		client_connection_needs_server_key_and_config: _('A client connection needs the server keys and config. Select an .ovpn profile to import them automatically, or click Cancel to use the default settings.'),
 		create_key_new_office: _('Create keys for a new remote office...'),
-		create_key_new_mobile: _('Create keys for a new mobile client...'),
+		create_key_new_mobile: _('Create keys for a new client...'),
 		dh: _('Diffie - Hellman Parameters'),
 		keygen_in_progress: _('Key generation in progress...'),
 		keygen_wait: _('Please wait while secure cryptographic, router-unique default assets are being generated.'),
@@ -1998,7 +1998,7 @@ const registerMobileClientForApp = async function (instance_id, keyDir, cn, pkiP
 	await Promise.all([
 		secureWriteFile(paths.crt, String(pkiPayload.cert || '').trim() + '\n'),
 		secureWriteFile(paths.key, String(pkiPayload.key || '').trim() + '\n'),
-		secureWriteFile(paths.tls, String(tlsPayload || '').trim() + '\n')
+		(tlsPayload && String(tlsPayload).trim()) ? secureWriteFile(paths.tls, String(tlsPayload).trim() + '\n') : Promise.resolve()
 	]);
 	if (clientPassword && String(clientPassword).length >= 4) {
 		await setClientPassword(instance_id, keyDir, cn, clientPassword);
@@ -3413,12 +3413,13 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 			const targetCn = selectDropdown.value.substring(9);
 			modalConfirmBtn.disabled = true;
 			const paths = getClientAssetPaths(instance_id, activeKeyDir, targetCn);
+			const serverUsesTls2 = (/^\s*tls-crypt-v2\b/m.test(String(serverAssets.conf || '')) && Boolean(serverAssets.tlsCrypt && serverAssets.tlsCrypt.trim()));
 			const [cCrt, cKey, cTls] = await Promise.all([
 				secureReadFile(paths.crt),
 				secureReadFile(paths.key),
-				secureReadFile(paths.tls)
+				serverUsesTls2 ? secureReadFile(paths.tls) : Promise.resolve('')
 			]);
-			if (!cCrt || !cKey || !cTls) {
+			if (!cCrt || !cKey || (serverUsesTls2 && !cTls)) {
 				modalConfirmBtn.disabled = false;
 				dupErrorBox.textContent = ICON.ERROR + _('Saved certificate or keys for this client are missing on disk.');
 				dupErrorBox.style.display = 'block';
@@ -3458,6 +3459,13 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 			return;
 		}
 
+		const hasCaPrivateKey = Boolean(serverAssets.ca && /-----BEGIN[^\n]*PRIVATE KEY-----/.test(serverAssets.ca));
+		if (!hasCaPrivateKey) {
+			dupErrorBox.textContent = ICON.ERROR + _('CA Private Key is missing in ca_') + nextId + _('.crt. Imported server configs only contain the public CA certificate. To sign client certs here, append the CA Private Key via OpenVPN Keys -> Show, or issue certs on your external CA.');
+			dupErrorBox.style.display = 'block';
+			return;
+		}
+
 		const rawPass = serverRequiresAuth ? String(passInput.value || '').replace(/[\r\n]/g, '') : '';
 		if (serverRequiresAuth && rawPass.length < 4) {
 			passInput.classList.add('cbi-input-invalid');
@@ -3467,6 +3475,7 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 			return;
 		}
 		const chosenYears = yearsSelect.value || '5';
+		const serverUsesTls2 = (/^\s*tls-crypt-v2\b/m.test(String(serverAssets.conf || '')) && Boolean(serverAssets.tlsCrypt && serverAssets.tlsCrypt.trim()));
 
 		finalizedCnName = cleanCn;
 		const descNode = document.getElementById('mobile-description-node');
@@ -3482,13 +3491,31 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 		modalCancelBtn.style.display = 'none';
 		statusFeedbackNode.style.display = 'block';
 
+		const finishClientGen = async function (pkiPayload, tlsPayload) {
+			await registerMobileClientForApp(instance_id, activeKeyDir, finalizedCnName, pkiPayload, tlsPayload, appData, rawPass);
+			forgedAssetsBundle = Object.assign({}, SERVER_FILES_TEMPLATE, {
+				conf: serverAssets.conf,
+				ca: pkiPayload.ca || serverAssets.ca,
+				cert: pkiPayload.cert,
+				key: pkiPayload.key,
+				tlsCrypt: tlsPayload || ''
+			});
+			modalConfirmBtn.disabled = false;
+			modalConfirmBtn.className = 'cbi-button cbi-button-action important';
+			modalConfirmBtn.textContent = TXT.INFO.export_profile + '\u00A0\u00A0\u00A0' + ICON.DOWNLOAD;
+		};
+
 		// Step 1: Run the standard Asynchronous Client Certificate generation pipeline
-		appData.keygenClass.executeAsynchronousKeyGen(nextId, appData.keygenClass.KEYTYPE.client_pki, appData.keygenClass.KEYTYPE.rsa2048_ec, chosenYears, finalizedCnName, '', statusFeedbackNode, secureFileCallbacks, function (keygenSuccess, pkiPayload) {
+		appData.keygenClass.executeAsynchronousKeyGen(nextId, appData.keygenClass.KEYTYPE.client_pki, appData.keygenClass.KEYTYPE.rsa2048_ec, chosenYears, finalizedCnName, '', statusFeedbackNode, secureFileCallbacks, async function (keygenSuccess, pkiPayload) {
 			if (!keygenSuccess || !pkiPayload) {
 				modalCancelBtn.style.display = 'inline-block';
 				modalConfirmBtn.disabled = false;
 				modalConfirmBtn.textContent = TXT.BTN.next + ' ' + ICON.ARROW;
 				statusFeedbackNode.value += '\n' + ICON.ERROR + ' ' + TXT.ERROR.keygen_failed;
+				return;
+			}
+			if (!serverUsesTls2) {
+				await finishClientGen(pkiPayload, '');
 				return;
 			}
 			statusFeedbackNode.value += '\n' + TXT.KEY.log_crt_completed_tls_client_keygen;
@@ -3502,21 +3529,7 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 					statusFeedbackNode.value += '\n' + ICON.ERROR + TXT.ERROR.tls_client_keygen_failed;
 					return;
 				}
-
-				await registerMobileClientForApp(instance_id, activeKeyDir, finalizedCnName, pkiPayload, tlsPayload, appData, rawPass);
-
-				// Pack all 5 crypto components cleanly into the finalized delivery bundle
-				forgedAssetsBundle = Object.assign({}, SERVER_FILES_TEMPLATE, {
-					conf: serverAssets.conf,
-					ca: pkiPayload.ca || serverAssets.ca,
-					cert: pkiPayload.cert,
-					key: pkiPayload.key,
-					tlsCrypt: tlsPayload
-				});
-				modalConfirmBtn.disabled = false;
-				modalConfirmBtn.className = 'cbi-button cbi-button-action important';
-				modalConfirmBtn.textContent = TXT.INFO.export_profile + '\u00A0\u00A0\u00A0' + ICON.DOWNLOAD;
-
+				await finishClientGen(pkiPayload, tlsPayload);
 			}, 'append');
 		}, 'fresh');
 	});
@@ -4206,12 +4219,13 @@ const downloadClientOvpnProfile = async function (instance_id, instObj, customUc
 		// Direct re-export for a specific pre-issued mobile client
 		if (!isSiteToSite && opts.preselectClientCn) {
 			const paths = getClientAssetPaths(instance_id, keyDir, opts.preselectClientCn);
+			const serverUsesTls2 = (/^\s*tls-crypt-v2\b/m.test(String(serverAssets.conf || '')) && Boolean(serverAssets.tlsCrypt && serverAssets.tlsCrypt.trim()));
 			const [cCrt, cKey, cTls] = await Promise.all([
 				readSafe(paths.crt),
 				readSafe(paths.key),
-				readSafe(paths.tls)
+				serverUsesTls2 ? readSafe(paths.tls) : Promise.resolve('')
 			]);
-			if (!cCrt || !cKey || !cTls) {
+			if (!cCrt || !cKey || (serverUsesTls2 && !cTls)) {
 				L.ui.addNotification(null, E('p', {}, TXT.ERROR.config_key_missing), 'error');
 				return;
 			}
@@ -5650,7 +5664,8 @@ const renderInstanceBox = function (s, idx, appData) {
 		}, [fgCheckbox, E('span', {}, ICON.SHIELD + TXT.FIREWALL.flood_guard)]);
 	}
 
-	const showIssuedClientsBox = (isServerRole && !instObj.serverSiteToSite);
+	const isNativeModernServer = (confContent.indexOf(CFG.CONF.modern_vpn_server) !== -1);
+	const showIssuedClientsBox = (isServerRole && !instObj.serverSiteToSite && isNativeModernServer);
 
 	// Build the main frame section layout
 	const sectionRootNode = E('div', {

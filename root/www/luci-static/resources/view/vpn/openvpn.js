@@ -1365,6 +1365,40 @@ const generateServerConfig = async function (appData, newInstanceItem, wizardPar
 		}
 	}
 
+	// Option A2: Split Tunnel (Access home LAN only)
+	if (wizardParams && wizardParams.strategy === OPENVPN.STRATEGY.STANDARD) {
+		config = config.replace(CFG.CONF.client_push_options_comment, '');
+		config = config.replace(/push "dhcp-option DNS.*\n/g, '');
+		const localLanSplit = await getLanIpMask(true);
+		if (localLanSplit && localLanSplit.ip) {
+			config += '\n# Split Tunnel (Home LAN Access)\n';
+			if (localLanSplit.ip.indexOf(':') !== -1) {
+				const localSub6 = appData.statusClass.netIPCIDR(localLanSplit.ip, localLanSplit.mask);
+				config += 'push "route-ipv6 ' + localSub6 + '"\n';
+			} else {
+				const localSub4 = appData.statusClass.netIPCIDR(localLanSplit.ip, null);
+				config += 'push "route ' + localSub4 + ' ' + localLanSplit.mask + '"\n';
+			}
+		}
+	}
+
+	// Option A2: Split Tunnel (Access home LAN only)
+	if (wizardParams && wizardParams.strategy === OPENVPN.STRATEGY.STANDARD) {
+		config = config.replace(CFG.CONF.client_push_options_comment, '');
+		config = config.replace(/push "dhcp-option DNS.*\n/g, '');
+		const localLanSplit = await getLanIpMask(true);
+		if (localLanSplit && localLanSplit.ip) {
+			config += '\n# Split Tunnel (Home LAN Access)\n';
+			if (localLanSplit.ip.indexOf(':') !== -1) {
+				const localSub6 = appData.statusClass.netIPCIDR(localLanSplit.ip, localLanSplit.mask);
+				config += 'push "route-ipv6 ' + localSub6 + '"\n';
+			} else {
+				const localSub4 = appData.statusClass.netIPCIDR(localLanSplit.ip, null);
+				config += 'push "route ' + localSub4 + ' ' + localLanSplit.mask + '"\n';
+			}
+		}
+	}
+
 	// Option B: Office network settings (Universal Multi-Client Site-to-Site LAN-LAN Setup)
 	if (wizardParams && wizardParams.strategy === OPENVPN.STRATEGY.SITETOSITE) {
 
@@ -1574,6 +1608,183 @@ const generateClientConfig = async function (appData, newInstanceItem, wizardPar
 /**
  * Resolves the active key directory for a server or client instance (/etc/openvpn/<id>/keys/ or legacy /etc/openvpn/keys/)
  */
+const getInstanceCcdDir = function (instance_id, confContent) {
+	const uciCcdDir = L.uci.get(CFG.CMD.openvpn, instance_id, 'ccddir');
+	if (uciCcdDir) {
+		return uciCcdDir.replace(/\/+$/, '');
+	}
+	if (confContent) {
+		const m = String(confContent).match(/^\s*client-config-dir\s+(\S+)/m);
+		if (m && m[1]) return m[1].replace(/\/+$/, '');
+	}
+	return '';
+};
+
+const openCcdEditorModal = async function (instance_id, ccdDir, cn, onSaved) {
+	const filePath = ccdDir + '/' + cn;
+	const existing = await secureReadFile(filePath);
+	const textArea = E('textarea', {
+		'class': 'cbi-input-textarea',
+		'rows': '10',
+		'wrap': 'off',
+		'placeholder': 'ifconfig-push 10.8.0.50 255.255.255.0\niroute 192.168.50.0 255.255.255.0\npush "route 10.10.5.0 255.255.255.0"',
+		'style': 'width:100%; font-family:var(--font-monospace, monospace); font-size:12px; background:#18181b; color:#4ade80; padding:12px; border-radius:4px; border:1px solid var(--border-color-medium, #cbd5e1);'
+	}, existing ? (existing.trim() + '\n') : '');
+
+	const saveBtn = E('button', { 'class': 'cbi-button cbi-button-save important', 'style': 'margin-right:8px;' }, TXT.BTN.save_config);
+	const delBtn = E('button', { 'class': 'cbi-button cbi-button-remove', 'style': 'margin-right:8px;' }, ICON.REMOVE + TXT.INFO.delete);
+	const cancelBtn = E('button', { 'class': 'cbi-button cbi-button-neutral' }, TXT.BTN.cancel);
+
+	if (!existing) delBtn.style.display = 'none';
+
+	cancelBtn.addEventListener('click', L.ui.hideModal);
+
+	saveBtn.addEventListener('click', async function (ev) {
+		ev.preventDefault();
+		saveBtn.disabled = true;
+		const cleanText = sanitizeInputText(textArea.value);
+		if (cleanText) {
+			await secureWriteFile(filePath, cleanText + '\n');
+		} else {
+			await secureRemoveFile(filePath);
+		}
+		L.ui.hideModal();
+		if (typeof onSaved === 'function') onSaved();
+		document.dispatchEvent(new CustomEvent('ovpn-clients-updated', { detail: { instanceId: instance_id } }));
+		L.ui.addNotification(null, E('p', {}, ICON.SUCCESS + ' ' + _('CCD updated for ') + cn + _('. Reconnect client to apply changes.')), 'info');
+	});
+
+	delBtn.addEventListener('click', async function (ev) {
+		ev.preventDefault();
+		if (!window.confirm(_('Delete CCD file for "') + cn + '"?')) return;
+		delBtn.disabled = true;
+		await secureRemoveFile(filePath);
+		L.ui.hideModal();
+		if (typeof onSaved === 'function') onSaved();
+		document.dispatchEvent(new CustomEvent('ovpn-clients-updated', { detail: { instanceId: instance_id } }));
+	});
+
+	L.ui.showModal(ICON.ROUTING + ' ' + _('Client Override (CCD): ') + cn, [
+		E('div', { 'class': 'cbi-map' }, [
+			E('div', { 'class': 'cbi-section' }, [
+				E('div', { 'style': 'font-size:11px; font-family:monospace; margin-bottom:8px; color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff);' }, TXT.INFO.file_location ? (TXT.INFO.file_location + filePath) : filePath),
+				E('div', { 'style': 'font-size:11px; margin-bottom:10px; padding:8px; border-radius:4px; background:var(--background-color-medium, #f4f4f5); border:1px dashed var(--border-color-medium, #cbd5e1); line-height:1.5;' }, [
+					E('strong', {}, _('Examples: ')),
+					E('code', {}, 'ifconfig-push 10.8.0.50 255.255.255.0'), '  |  ',
+					E('code', {}, 'iroute 192.168.50.0 255.255.255.0'), '  |  ',
+					E('code', {}, 'push "route 10.10.5.0 255.255.255.0"')
+				]),
+				textArea,
+				E('div', { 'style': 'text-align:right; margin-top:15px; border-top:1px solid var(--border-color-medium, #cbd5e1); padding-top:12px;' }, [
+					saveBtn, delBtn, cancelBtn
+				])
+			])
+		])
+	]);
+	textArea.focus();
+};
+
+const renderCcdOverridesBox = function (instance_id, confContent, ccdDir, appData) {
+	const contentContainer = E('div', { 'style': 'display:none; margin-top:8px;' });
+	const summaryLine = E('div', {
+		'style': 'width:100%; display:block; font-size:11px; font-family:var(--font-monospace, monospace); color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff); padding:4px 5px; margin-bottom:6px; white-space:normal; word-break:break-all;'
+	}, ICON.POINT + ccdDir);
+	const toggleArrow = E('span', { 'style': 'margin-right:8px; font-size:11px; cursor:pointer; user-select:none;' }, '▶ ');
+	const legendTitle = E('span', {}, _('Client Overrides (CCD)'));
+
+	const cnInput = E('input', {
+		'type': 'text',
+		'class': 'cbi-input-text',
+		'placeholder': _('Client CN (e.g. branch1)'),
+		'style': 'width:200px; font-family:monospace; margin-right:8px;'
+	});
+	const addCcdBtn = E('button', { 'class': 'btn cbi-button cbi-button-add', 'style': 'font-weight:bold;' }, ICON.PLUS + _('Add / Edit CCD'));
+
+	const reloadCcd = async function () {
+		const out = await luci_app_openvpn_plus(['listccd', ccdDir]);
+		const files = (out && !out.startsWith('ERROR:')) ? out.split('\n').map(function (s) { return s.trim(); }).filter(Boolean) : [];
+		legendTitle.textContent = _('Client Overrides (CCD: ') + files.length + ')';
+		contentContainer.innerHTML = '';
+
+		if (files.length === 0) {
+			summaryLine.textContent = ICON.POINT + ccdDir + ' (empty)';
+			contentContainer.appendChild(E('div', { 'style': 'font-style:italic; font-size:12px; margin-bottom:8px; color:var(--text-color-medium, #71717a);' }, _('No CCD override files in ') + ccdDir));
+		} else {
+			summaryLine.textContent = ICON.POINT + ccdDir + '  |  ' + files.join(', ');
+			const tbody = E('tbody');
+			files.forEach(function (fname) {
+				const editBtn = E('button', { 'class': 'btn cbi-button cbi-button-action', 'style': 'margin-right:6px;' }, _('Edit CCD'));
+				editBtn.addEventListener('click', function (ev) {
+					ev.preventDefault();
+					openCcdEditorModal(instance_id, ccdDir, fname, reloadCcd);
+				});
+				const delBtn = E('button', { 'class': 'btn cbi-button cbi-button-remove' }, ICON.REMOVE + TXT.INFO.delete);
+				delBtn.addEventListener('click', async function (ev) {
+					ev.preventDefault();
+					if (!window.confirm(_('Delete CCD file for "') + fname + '"?')) return;
+					await secureRemoveFile(ccdDir + '/' + fname);
+					reloadCcd();
+				});
+				tbody.appendChild(E('tr', { 'class': 'cbi-section-table-row' }, [
+					E('td', { 'style': 'font-family:monospace; font-weight:bold;' }, fname),
+					E('td', { 'style': 'font-family:monospace; font-size:11px;' }, ccdDir + '/' + fname),
+					E('td', { 'style': 'text-align:right; white-space:nowrap;' }, [editBtn, delBtn])
+				]));
+			});
+			contentContainer.appendChild(E('table', { 'class': 'table cbi-section-table', 'style': 'width:100%; margin-bottom:10px;' }, [
+				E('thead', {}, [
+					E('tr', { 'class': 'cbi-section-table-titles' }, [
+						E('th', { 'class': 'cbi-section-table-cell' }, _('Client (CN)')),
+						E('th', { 'class': 'cbi-section-table-cell' }, _('Path')),
+						E('th', { 'class': 'cbi-section-table-cell', 'style': 'text-align:right;' }, _('Actions'))
+					])
+				]),
+				tbody
+			]));
+		}
+		contentContainer.appendChild(E('div', { 'style': 'display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-top:6px;' }, [cnInput, addCcdBtn]));
+	};
+
+	addCcdBtn.addEventListener('click', function (ev) {
+		ev.preventDefault();
+		const cleanCn = appData.wizardClass.getValidCommonName(sanitizeInputLine(cnInput.value));
+		if (!cleanCn) {
+			cnInput.classList.add('cbi-input-invalid');
+			cnInput.focus();
+			return;
+		}
+		cnInput.classList.remove('cbi-input-invalid');
+		cnInput.value = '';
+		openCcdEditorModal(instance_id, ccdDir, cleanCn, reloadCcd);
+	});
+
+	const clickableLegend = E('legend', {
+		'style': 'font-weight:bold; font-size:13px; padding:0 8px; cursor:pointer; user-select:none;',
+		'click': function () {
+			const isHidden = (contentContainer.style.display === 'none');
+			if (isHidden) {
+				contentContainer.style.display = 'block';
+				summaryLine.style.display = 'none';
+				toggleArrow.textContent = '▼ ';
+			} else {
+				contentContainer.style.display = 'none';
+				summaryLine.style.display = 'block';
+				toggleArrow.textContent = '▶ ';
+			}
+		}
+	}, [toggleArrow, ICON.ROUTING + ' ', legendTitle]);
+
+	reloadCcd();
+
+	return E('fieldset', {
+		'class': 'cbi-section-fieldset',
+		'style': 'margin-bottom:20px; padding:15px; border:1px solid var(--border-color-medium, #cbd5e1); border-radius:4px; background:transparent;'
+	}, [
+		clickableLegend,
+		E('div', { 'class': 'cbi-section-node', 'style': 'padding:0 5px;' }, [contentContainer, summaryLine])
+	]);
+};
+
 const getInstanceKeyDir = function (instance_id, confContent) {
 	const uciKeyDir = L.uci.get(CFG.CMD.openvpn, instance_id, 'keydir');
 	if (uciKeyDir) {
@@ -3282,7 +3493,7 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 				// Pack all 5 crypto components cleanly into the finalized delivery bundle
 				forgedAssetsBundle = Object.assign({}, SERVER_FILES_TEMPLATE, {
 					conf: serverAssets.conf,
-					ca: pkiPayload.ca,
+					ca: pkiPayload.ca || serverAssets.ca,
 					cert: pkiPayload.cert,
 					key: pkiPayload.key,
 					tlsCrypt: tlsPayload
@@ -5080,12 +5291,24 @@ const renderIssuedClientsBox = function (instance_id, instObj, displayId, keyDir
 	});
 
 	const hasUserAuth = /^\s*auth-user-pass-verify\b/m.test(String(confContent || ''));
+	const ccdDir = getInstanceCcdDir(instance_id, confContent);
 
 	const reloadTable = async function () {
 		const [list, authMap] = await Promise.all([
 			loadClientRegistry(instance_id, keyDir),
 			loadUsersAuthMap(instance_id, keyDir)
 		]);
+		const ccdMap = {};
+		if (ccdDir && list.length > 0) {
+			const ccdStats = await Promise.all(list.map(function (it) {
+				return (it && it.cn) ? secureStatFile(ccdDir + '/' + it.cn) : Promise.resolve(null);
+			}));
+			list.forEach(function (it, idx) {
+				if (it && it.cn && ccdStats[idx] && ccdStats[idx].type === 'file' && ccdStats[idx].size > 0) {
+					ccdMap[it.cn] = true;
+				}
+			});
+		}
 		legendTitleText.textContent = _('Issued Clients (') + list.length + ')';
 		contentContainer.innerHTML = '';
 
@@ -5124,11 +5347,24 @@ const renderIssuedClientsBox = function (instance_id, instObj, displayId, keyDir
 				? E('span', { 'style': 'color:var(--success-color-high, #00ac59); font-weight:bold; font-size:12px;' }, ICON.CHECK + _('Set'))
 				: E('span', { 'style': 'color:var(--warn-color-high, #eab308); font-weight:bold; font-size:12px;' }, ICON.WARNING + _('Not set'));
 
+			const hasCcd = Boolean(ccdMap[item.cn]);
+			const ccdBadge = hasCcd
+				? E('span', { 'style': 'color:var(--primary-color-high, #1976d2); font-weight:bold; font-size:12px;' }, ICON.CHECK + _('Set'))
+				: E('span', { 'style': 'color:var(--text-color-medium, #71717a); font-size:12px;' }, '-');
+
 			const passBtn = E('button', { 'class': 'btn cbi-button cbi-button-action', 'style': 'margin-right:6px;' }, _('Password'));
 			passBtn.addEventListener('click', function (ev) {
 				ev.preventDefault();
 				openSetClientPasswordModal(instance_id, keyDir, item.cn);
 			});
+
+			const ccdBtn = ccdDir ? E('button', { 'class': 'btn cbi-button cbi-button-neutral', 'style': 'margin-right:6px;' }, _('CCD')) : '';
+			if (ccdBtn) {
+				ccdBtn.addEventListener('click', function (ev) {
+					ev.preventDefault();
+					openCcdEditorModal(instance_id, ccdDir, item.cn, reloadTable);
+				});
+			}
 
 			const expBtn = E('button', { 'class': 'btn cbi-button cbi-button-positive', 'style': 'margin-right:6px;' }, ICON.DOWNLOAD + _('Export / QR'));
 			expBtn.addEventListener('click', function (ev) {
@@ -5141,6 +5377,7 @@ const renderIssuedClientsBox = function (instance_id, instObj, displayId, keyDir
 				ev.preventDefault();
 				if (!window.confirm(_('Delete client "' ) + item.cn + _('"? Saved keys will be removed.'))) return;
 				delBtn.disabled = true;
+				if (ccdDir) await secureRemoveFile(ccdDir + '/' + item.cn);
 				await deleteMobileClients(instance_id, keyDir, [item.cn]);
 			});
 
@@ -5149,7 +5386,8 @@ const renderIssuedClientsBox = function (instance_id, instObj, displayId, keyDir
 				E('td', { 'style': 'font-family:monospace; font-size:12px;' }, item.createdAt || '-'),
 				E('td', { 'style': 'font-family:monospace; font-size:12px;' }, item.expiresAt || '-'),
 				E('td', {}, passBadge),
-				E('td', { 'style': 'text-align:right; white-space:nowrap;' }, [passBtn, expBtn, delBtn])
+				E('td', {}, ccdBadge),
+				E('td', { 'style': 'text-align:right; white-space:nowrap;' }, [passBtn, ccdBtn, expBtn, delBtn])
 			]));
 		});
 
@@ -5160,6 +5398,7 @@ const renderIssuedClientsBox = function (instance_id, instObj, displayId, keyDir
 					E('th', { 'class': 'cbi-section-table-cell' }, _('Issued')),
 					E('th', { 'class': 'cbi-section-table-cell' }, _('Expires')),
 					E('th', { 'class': 'cbi-section-table-cell' }, _('Password')),
+					E('th', { 'class': 'cbi-section-table-cell' }, _('CCD')),
 					E('th', { 'class': 'cbi-section-table-cell', 'style': 'text-align:right;' }, _('Actions'))
 				])
 			]),
@@ -5424,6 +5663,8 @@ const renderInstanceBox = function (s, idx, appData) {
 				const freshOriginalText = sectionRootNode.getAttribute('data-original-content') || '';
 				handleInstanceSave(instance_id, instObj, role, txtArea, saveBtn, cNotice, freshOriginalText, sectionRootNode, appData);
 			}) : '',
+
+			(!showIssuedClientsBox && isServerRole && getInstanceCcdDir(instance_id, confContent)) ? renderCcdOverridesBox(instance_id, confContent, getInstanceCcdDir(instance_id, confContent), appData) : '',
 
 			renderConfigEditor(instance_id, txtArea, saveBtn),
 
@@ -5909,14 +6150,22 @@ const syncInstanceFirewallRule = async function (instance_id, instObj, role, cus
 				targetProto = OPENVPN.PROTO.udp;
 			}
 
-			// Ensure the inbound WAN port rule exists and matches target metrics
-			safeUciAdd(CFG.CMD.firewall, 'rule', fwRuleSection);
-			safeUciSet(CFG.CMD.firewall, fwRuleSection, 'name', CFG.ID.fw_openvpn_server + instance_id);
-			safeUciSet(CFG.CMD.firewall, fwRuleSection, 'src', 'wan');
-			safeUciSet(CFG.CMD.firewall, fwRuleSection, 'dest_port', String(targetPort));
-			safeUciSet(CFG.CMD.firewall, fwRuleSection, 'proto', targetProto);
-			safeUciSet(CFG.CMD.firewall, fwRuleSection, 'target', 'ACCEPT');
-			safeUciSet(CFG.CMD.firewall, fwRuleSection, 'enabled', '1');
+			const localBindMatch = String(conf || '').match(/^\s*local\s+(\S+)/m);
+			const hasSpecificLocalBind = Boolean(localBindMatch && localBindMatch[1] && localBindMatch[1] !== '0.0.0.0');
+
+			if (hasSpecificLocalBind) {
+				// Bound to local IP (e.g. br-lan): traffic arrives via DNAT Port Forward, not direct WAN Input
+				safeUciRemove(CFG.CMD.firewall, fwRuleSection);
+			} else {
+				// Ensure the inbound WAN port rule exists and matches target metrics
+				safeUciAdd(CFG.CMD.firewall, 'rule', fwRuleSection);
+				safeUciSet(CFG.CMD.firewall, fwRuleSection, 'name', CFG.ID.fw_openvpn_server + instance_id);
+				safeUciSet(CFG.CMD.firewall, fwRuleSection, 'src', 'wan');
+				safeUciSet(CFG.CMD.firewall, fwRuleSection, 'dest_port', String(targetPort));
+				safeUciSet(CFG.CMD.firewall, fwRuleSection, 'proto', targetProto);
+				safeUciSet(CFG.CMD.firewall, fwRuleSection, 'target', 'ACCEPT');
+				safeUciSet(CFG.CMD.firewall, fwRuleSection, 'enabled', '1');
+			}
 
 			// Manage the custom flood guard script include block
 			if (floodGuardEnabled === true) {
@@ -6283,6 +6532,45 @@ const renderFirewallInfoBox = function (appData) {
 		}
 	});
 
+	const localBoundServers = [];
+	if (appData && Array.isArray(appData.instances)) {
+		appData.instances.forEach(function (inst) {
+			if (inst && inst.role === OPENVPN.ROLE.SERVER && inst.confContent) {
+				const lm = inst.confContent.match(/^\s*local\s+(\S+)/m);
+				if (lm && lm[1] && lm[1] !== '0.0.0.0') {
+					localBoundServers.push({ ip: lm[1], port: String(inst.port || ''), proto: String(inst.proto || 'udp').toUpperCase() });
+				}
+			}
+		});
+	}
+
+	const allRedirects = L.uci.sections(CFG.CMD.firewall, 'redirect') || [];
+	const portForwardsList = [];
+	allRedirects.forEach(function (rd) {
+		if (!rd || rd.enabled === '0') return;
+		const destIp = String(rd.dest_ip || '');
+		const destPort = String(rd.dest_port || rd.src_dport || '');
+		const srcDport = String(rd.src_dport || destPort || '');
+		const rdProto = String(rd.proto || 'tcp udp').toUpperCase();
+		const matchesLocalSrv = localBoundServers.some(function (ls) {
+			return ls.ip === destIp && (!ls.port || ls.port === destPort || ls.port === srcDport);
+		});
+		if (matchesLocalSrv) {
+			portForwardsList.push((rd.src || 'wan') + ':' + srcDport + '/' + rdProto + ' -> ' + destIp + ':' + destPort);
+		}
+	});
+
+	let localBindInfoNode = '';
+	if (localBoundServers.length > 0) {
+		const missingText = localBoundServers.map(function (ls) { return ls.proto + ' ' + ls.ip + ':' + ls.port; }).join(', ');
+		localBindInfoNode = E('div', { 'style': 'margin-top: 8px;' }, [
+			E('strong', {}, ICON.CHECK + _('Port Forwards (br-lan bind): ')),
+			portForwardsList.length > 0
+				? E('code', {}, portForwardsList.join(', '))
+				: E('span', {}, [E('code', {}, missingText), ' ', _('(configure Port Forward in Network -> Firewall -> Port Forwards)')])
+		]);
+	}
+
 	const activeRulesArray = Object.keys(customPortsMap).sort();
 	const firewallContainer = E('fieldset', {
 		'class': 'class_fieldset',
@@ -6294,6 +6582,7 @@ const renderFirewallInfoBox = function (appData) {
 			E('code', { 'title': TXT.FIREWALL.openvpn_tunnel_interface, 'style': 'cursor:help; border-bottom:1px dashed var(--border-color-medium, #cbd5e1);' }, 'tun+'), TXT.FIREWALL.devices_autocreated,
 			E('div', { 'style': 'margin-top: 8px;' }),
 			E('strong', {}, ICON.CHECK + TXT.FIREWALL.inbound_access), TXT.FIREWALL.wan_ports, activeRulesArray.length > 0 ? E('code', {}, activeRulesArray.join(', ')) : E('code', {}, 'None'), TXT.FIREWALL.auto_open_secure_connection,
+			localBindInfoNode,
 			E('div', { 'style': 'margin-top: 8px;' }),
 			smartFilterContainer
 		])

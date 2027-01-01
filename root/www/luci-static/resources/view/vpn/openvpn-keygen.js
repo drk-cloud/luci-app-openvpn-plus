@@ -643,8 +643,11 @@ const executeAsynchronousKeyGen = function (instance_id, active_mode, rawBitsSel
 								var caPromise;
 
 								if (active_mode === KEYTYPE.client_pki) {
-									// Read the file and use empty string if it fails
-									caPromise = secureFileCallbacks.secureReadFile(CFG.FILE.dir_keys + 'ca_' + instance_id + '.crt');
+									// Check per-server directory first, then legacy /etc/openvpn/keys/
+									caPromise = secureFileCallbacks.secureReadFile('/etc/openvpn/' + instance_id + '/keys/ca_' + instance_id + '.crt').then(function (c) {
+										if (c && String(c).trim()) return c;
+										return secureFileCallbacks.secureReadFile(CFG.FILE.dir_keys + 'ca_' + instance_id + '.crt');
+									});
 								} else {
 									// Do not read the file, just send an empty string immediately
 									caPromise = Promise.resolve('');

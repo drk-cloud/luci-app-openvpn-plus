@@ -316,7 +316,8 @@ internal_securepath() {
 		/etc/openvpn/luci/*|\
 		/etc/openvpn/keys/*|\
 		/etc/openvpn/*/keys/*|\
-		/etc/openvpn/*/ccd/*)
+		/etc/openvpn/*/ccd/*|\
+		/etc/openvpn/ccd_*/*)
 			# Full read and write access
 			return 0
 			;;
@@ -2771,6 +2772,33 @@ keygen_worker() {
 	return $exit_code
 }
 
+listccd() {
+	shift
+	if [ "$#" -ne 1 ]; then
+		printf "%s\n" "ERROR: Invalid number of parameters." >&2
+		return 1
+	fi
+	local ccd_dir="$1"
+	if ! internal_checkpath "$ccd_dir"; then
+		printf "%s\n" "ERROR: Invalid path." >&2
+		return 1
+	fi
+	case "$ccd_dir" in
+		/etc/openvpn/*/ccd|/etc/openvpn/ccd_*) ;;
+		*)
+			printf "%s\n" "ERROR: Access denied." >&2
+			return 1
+			;;
+	esac
+	[ -d "$ccd_dir" ] || return 0
+	local f
+	for f in "$ccd_dir"/*; do
+		[ -f "$f" ] || continue
+		printf "%s\n" "${f##*/}"
+	done
+	return 0
+}
+
 authverify() {
 	shift
 	local cred_file="${1:-}"
@@ -2863,7 +2891,7 @@ mkdirccd() {
 }
 
 usage() {
-	local args="{getl3dev|getmac|lanip|getnetstat|bestcrypto|readstatus|readfile|writefile|removefile|statfile|ovpnver|ovpnstart|ovpnrestart|ovpnstop|ovpnservice|firewallservice|firewallnft|openssldgst|symlink|iroute|cleanipdns|checkip|resolveip|checkport|checksroute|checkddns|publicip|wgetddns|ddnsservice|ucisortovpn|cleanup|keymeta|keygenclean|mkdirccd|mkdirserver|authverify|initkeys|keygen} [parameters]"
+	local args="{getl3dev|getmac|lanip|getnetstat|bestcrypto|readstatus|readfile|writefile|removefile|statfile|ovpnver|ovpnstart|ovpnrestart|ovpnstop|ovpnservice|firewallservice|firewallnft|openssldgst|symlink|iroute|cleanipdns|checkip|resolveip|checkport|checksroute|checkddns|publicip|wgetddns|ddnsservice|ucisortovpn|cleanup|keymeta|keygenclean|mkdirccd|mkdirserver|authverify|listccd|initkeys|keygen} [parameters]"
 	# Check if the user gave an argument
 	if [ -z "$1" ]; then
 		echo "Usage: $0 $args"
@@ -2910,6 +2938,7 @@ case "$1" in
 	mkdirccd)		mkdirccd "$@" ;;
 	mkdirserver)	mkdirserver "$@" ;;
 	authverify)		authverify "$@" ;;
+	listccd)		listccd "$@" ;;
 
 	# async worker with start-stop-daemon
 	firewallservice)		firewallservice_async "$@" ;;

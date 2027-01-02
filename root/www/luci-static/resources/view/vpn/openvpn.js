@@ -1286,9 +1286,11 @@ const generateServerConfig = async function (appData, newInstanceItem, wizardPar
 
 	const targetKeyDir = (wizardParams && wizardParams.keyDir) ? wizardParams.keyDir : (newInstanceItem.keyDir || CFG.FILE.dir_keys);
 	const targetCcdDir = (wizardParams && wizardParams.ccdDir) ? wizardParams.ccdDir : (newInstanceItem.ccdDir || '');
+	const useSharedCa = Boolean(wizardParams && wizardParams.useSharedCa === true);
+	const caTargetPath = useSharedCa ? '/etc/openvpn/ca/ca.crt' : (targetKeyDir + 'ca_' + id + '.crt');
 
 	let config = appData.serverTemplate
-		.replace(new RegExp(escapeRegExp(CFG.FILE.dir_keys + CFG.FILE.ca_def_crt), 'g'), targetKeyDir + 'ca_' + id + '.crt')
+		.replace(new RegExp(escapeRegExp(CFG.FILE.dir_keys + CFG.FILE.ca_def_crt), 'g'), caTargetPath)
 		.replace(new RegExp(escapeRegExp(CFG.FILE.dir_keys + CFG.FILE.server_def_crt), 'g'), targetKeyDir + 'server_' + id + '.crt')
 		.replace(new RegExp(escapeRegExp(CFG.FILE.dir_keys + CFG.FILE.server_def_key), 'g'), targetKeyDir + 'server_' + id + '.key')
 		.replace(new RegExp(escapeRegExp(CFG.FILE.dir_keys + CFG.FILE.dh_def_pem), 'g'), targetKeyDir + 'dh_' + id + '.pem')
@@ -1301,6 +1303,9 @@ const generateServerConfig = async function (appData, newInstanceItem, wizardPar
 		.replace(/^server-ipv6\s+fd00:db8:0:1::\/64/m, 'server-ipv6 ' + targetIpv6Subnet)
 		.replace(CFG.CONF.openvpn_instance_status, 'openvpn.' + id + '.status');
 
+	if (useSharedCa) {
+		config += '\n# Shared Router CA Revocation List (CRL)\ncrl-verify /etc/openvpn/ca/crl.pem\n';
+	}
 	if (targetCcdDir) {
 		config += '\n# Per-client CCD directory\nclient-config-dir ' + targetCcdDir + '\n';
 	}
@@ -1588,6 +1593,130 @@ const generateClientConfig = async function (appData, newInstanceItem, wizardPar
 /**
  * Resolves the active key directory for a server or client instance (/etc/openvpn/<id>/keys/ or legacy /etc/openvpn/keys/)
  */
+const isServerUsingSharedCa = function (confContent) {
+	return /^\s*ca\s+\/etc\/openvpn\/ca\/ca\.crt\b/m.test(String(confContent || ''));
+};
+
+const revokeClientCertificate = function (instance_id, keyDir, cn, appData) {
+	if (!window.confirm(_('Revoke certificate for "') + cn + _('" and update CRL?\n\nRevoked clients cannot connect again. If the client is currently online, restart this server instance to drop the active session immediately.'))) {
+		return;
+	}
+	appData.keygenClass.promptCaPassphraseModal(luci_app_openvpn_plus, _('Revoke Certificate: ') + cn, async function (passHex) {
+		const paths = getClientAssetPaths(instance_id, keyDir, cn);
+		const res = await luci_app_openvpn_plus(['revokecert', paths.crt, passHex]);
+		if (res && res.indexOf('SUCCESS:') === 0) {
+			const list = await loadClientRegistry(instance_id, keyDir);
+			const revTime = formatFullDate(new Date());
+			const updated = list.map(function (it) {
+				if (it && it.cn && it.cn.toLowerCase() === cn.toLowerCase()) {
+					return Object.assign({}, it, { revoked: true, revokedAt: revTime });
+				}
+				return it;
+			});
+			await saveClientRegistry(instance_id, keyDir, updated);
+			document.dispatchEvent(new CustomEvent('ovpn-clients-updated', { detail: { instanceId: instance_id } }));
+			L.ui.addNotification(null, E('p', {}, ICON.SUCCESS + ' ' + _('Certificate revoked for ') + cn + _('. CRL updated.')), 'info');
+		} else {
+			L.ui.addNotification(null, E('p', {}, ICON.ERROR + ' ' + (res || _('Revoke failed.'))), 'error');
+		}
+	});
+};
+
+const openSharedCaManagerModal = async function (appData) {
+	const [caStat, crlRaw] = await Promise.all([
+		appData.keygenClass.getSharedCaStatus(luci_app_openvpn_plus),
+		luci_app_openvpn_plus(['listcrl'])
+	]);
+
+	if (!caStat.initialized) {
+		const initBtn = E('button', { 'class': 'cbi-button cbi-button-action important', 'style': 'margin-right:10px;' }, _('Initialize Shared CA'));
+		const closeBtn = E('button', { 'class': 'cbi-button cbi-button-neutral' }, TXT.BTN.close);
+		initBtn.addEventListener('click', function (ev) {
+			ev.preventDefault();
+			L.ui.hideModal();
+			appData.keygenClass.openInitSharedCaModal(luci_app_openvpn_plus, function () {
+				L.ui.addNotification(null, E('p', {}, ICON.SUCCESS + ' ' + _('Shared Router CA initialized.')), 'info');
+			});
+		});
+		closeBtn.addEventListener('click', L.ui.hideModal);
+		L.ui.showModal(ICON.SHIELD + ' ' + _('Router CA / CRL'), [
+			E('div', { 'class': 'cbi-map' }, [
+				E('div', { 'class': 'cbi-section' }, [
+					E('p', { 'style': 'margin-bottom:15px;' }, _('Shared Router CA (/etc/openvpn/ca/) has not been initialized yet. Create it now or via the Setup Wizard.')),
+					E('div', { 'style': 'text-align:right; border-top:1px solid var(--border-color-medium, #cbd5e1); padding-top:12px;' }, [initBtn, closeBtn])
+				])
+			])
+		]);
+		return;
+	}
+
+	const crlLines = (crlRaw && !crlRaw.startsWith('ERROR:')) ? crlRaw.split('\n').map(function (l) { return l.trim(); }).filter(Boolean) : [];
+	const crlRows = crlLines.map(function (l) {
+		const p = l.split('|');
+		return E('tr', { 'class': 'cbi-section-table-row' }, [
+			E('td', { 'style': 'font-family:monospace; font-size:11px;' }, p[0] || '-'),
+			E('td', { 'style': 'font-family:monospace; font-size:11px;' }, p[1] || '-'),
+			E('td', { 'style': 'font-family:monospace; font-weight:bold;' }, p[2] || '-')
+		]);
+	});
+
+	const dlCaBtn = E('button', { 'class': 'cbi-button cbi-button-save', 'style': 'margin-right:8px;' }, ICON.DOWNLOAD + _('Download ca.crt'));
+	const dlCrlBtn = E('button', { 'class': 'cbi-button cbi-button-save', 'style': 'margin-right:8px;' }, ICON.DOWNLOAD + _('Download crl.pem'));
+	const closeBtn = E('button', { 'class': 'cbi-button cbi-button-neutral' }, TXT.BTN.close);
+
+	const triggerDownload = async function (path, fname) {
+		const txt = await secureReadFile(path);
+		if (!txt) return;
+		const blob = new Blob([txt], { type: 'text/plain' });
+		const a = document.createElement('a');
+		a.href = URL.createObjectURL(blob);
+		a.download = fname;
+		document.body.appendChild(a);
+		a.click();
+		document.body.removeChild(a);
+	};
+	dlCaBtn.addEventListener('click', function (ev) { ev.preventDefault(); triggerDownload('/etc/openvpn/ca/ca.crt', 'ca.crt'); });
+	dlCrlBtn.addEventListener('click', function (ev) { ev.preventDefault(); triggerDownload('/etc/openvpn/ca/crl.pem', 'crl.pem'); });
+	closeBtn.addEventListener('click', L.ui.hideModal);
+
+	L.ui.showModal(ICON.SHIELD + ' ' + _('Router CA / CRL'), [
+		E('div', { 'class': 'cbi-map' }, [
+			E('div', { 'class': 'cbi-section' }, [
+				E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, _('CA Subject')),
+					E('div', { 'class': 'cbi-value-field', 'style': 'font-family:monospace; font-weight:bold; padding-top:6px;' }, caStat.subject || '-')
+				]),
+				E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, _('Expires')),
+					E('div', { 'class': 'cbi-value-field', 'style': 'font-family:monospace; padding-top:6px;' }, caStat.expires || '-')
+				]),
+				E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, _('CA Key Security')),
+					E('div', { 'class': 'cbi-value-field', 'style': 'padding-top:6px; font-weight:bold; color:' + (caStat.encrypted ? 'var(--success-color-high, #00ac59)' : 'var(--warn-color-high, #eab308)') + ';' },
+						caStat.encrypted ? (ICON.CHECK + _('AES-256 Encrypted (Password protected)')) : (ICON.WARNING + _('Unencrypted'))
+					)
+				]),
+				E('div', { 'style': 'margin-top:15px;' }, [
+					E('strong', { 'style': 'display:block; margin-bottom:8px;' }, _('Revoked Certificates (') + crlRows.length + ')'),
+					crlRows.length === 0
+						? E('div', { 'style': 'font-style:italic; font-size:12px; color:var(--text-color-medium, #71717a);' }, _('No certificates have been revoked.'))
+						: E('table', { 'class': 'table cbi-section-table', 'style': 'width:100%;' }, [
+							E('thead', {}, [E('tr', { 'class': 'cbi-section-table-titles' }, [
+								E('th', { 'class': 'cbi-section-table-cell' }, _('Serial')),
+								E('th', { 'class': 'cbi-section-table-cell' }, _('Revoked')),
+								E('th', { 'class': 'cbi-section-table-cell' }, _('Subject'))
+							])]),
+							E('tbody', {}, crlRows)
+						])
+				]),
+				E('div', { 'style': 'text-align:right; margin-top:15px; border-top:1px solid var(--border-color-medium, #cbd5e1); padding-top:12px;' }, [
+					dlCaBtn, dlCrlBtn, closeBtn
+				])
+			])
+		])
+	]);
+};
+
 const getInstanceCcdDir = function (instance_id, confContent) {
 	const uciCcdDir = L.uci.get(CFG.CMD.openvpn, instance_id, 'ccddir');
 	if (uciCcdDir) {
@@ -1733,6 +1862,7 @@ const renderCcdOverridesBox = function (instance_id, instObj, displayId, keyDir,
 			const e = ensureEntry(r.cn);
 			e.createdAt = r.createdAt || '';
 			e.expiresAt = r.expiresAt || '';
+			e.revoked = Boolean(r.revoked);
 			e.hasKeys = Boolean(r.expiresAt);
 		});
 
@@ -1769,9 +1899,13 @@ const renderCcdOverridesBox = function (instance_id, instObj, displayId, keyDir,
 			const tbody = E('tbody');
 			orderedNames.forEach(function (name) {
 				const item = itemsMap[name];
-				const certBadge = item.hasKeys
-					? E('span', { 'style': 'font-family:monospace; font-size:12px;' }, item.expiresAt)
-					: E('span', { 'style': 'color:var(--warn-color-high, #eab308); font-size:12px; font-weight:bold;' }, _('Keys not issued yet'));
+				const isSharedCa = isServerUsingSharedCa(confContent);
+				const isRevoked = Boolean(item.revoked);
+				const certBadge = isRevoked
+					? E('span', { 'style': 'color:var(--error-color-high, #f62b12); font-weight:bold; font-size:12px;' }, ICON.ERROR + _('REVOKED'))
+					: (item.hasKeys
+						? E('span', { 'style': 'font-family:monospace; font-size:12px;' }, item.expiresAt)
+						: E('span', { 'style': 'color:var(--warn-color-high, #eab308); font-size:12px; font-weight:bold;' }, _('Keys not issued yet')));
 				const ccdBadge = item.hasCcd
 					? E('span', { 'style': 'color:var(--primary-color-high, #1976d2); font-weight:bold; font-size:12px;' }, ICON.CHECK + _('Set'))
 					: E('span', { 'style': 'color:var(--text-color-medium, #71717a); font-size:12px;' }, '-');
@@ -1784,7 +1918,14 @@ const renderCcdOverridesBox = function (instance_id, instObj, displayId, keyDir,
 					});
 				}
 
-				const expBtn = (isS2S || item.hasKeys) ? E('button', { 'class': 'btn cbi-button cbi-button-positive', 'style': 'margin-right:6px;' }, ICON.DOWNLOAD + _('Create / Export')) : '';
+				const expBtn = (!isRevoked && (isS2S || item.hasKeys)) ? E('button', { 'class': 'btn cbi-button cbi-button-positive', 'style': 'margin-right:6px;' }, ICON.DOWNLOAD + _('Create / Export')) : '';
+				const revBtn = (isSharedCa && item.hasKeys && !isRevoked) ? E('button', { 'class': 'btn cbi-button cbi-button-neutral', 'style': 'margin-right:6px; color:var(--error-color-high, #f62b12); font-weight:bold;' }, _('Revoke')) : '';
+				if (revBtn) {
+					revBtn.addEventListener('click', function (ev) {
+						ev.preventDefault();
+						revokeClientCertificate(instance_id, keyDir, item.cn, appData);
+					});
+				}
 				if (expBtn) {
 					expBtn.addEventListener('click', function (ev) {
 						ev.preventDefault();
@@ -1813,7 +1954,7 @@ const renderCcdOverridesBox = function (instance_id, instObj, displayId, keyDir,
 					E('td', { 'style': 'font-family:monospace; font-size:12px;' }, item.createdAt || '-'),
 					E('td', {}, certBadge),
 					E('td', {}, ccdBadge),
-					E('td', { 'style': 'text-align:right; white-space:nowrap;' }, [ccdBtn, expBtn, delBtn])
+					E('td', { 'style': 'text-align:right; white-space:nowrap;' }, [ccdBtn, expBtn, revBtn, delBtn])
 				]));
 			});
 
@@ -2292,7 +2433,7 @@ return [extConf];
 	// Push all tasks into an array to fire them simultaneously
 	const filePromises = [
 		initFile(CFG.FILE.dir_cfg + id + '.conf', null, newInstanceItem, appData, wizardParams),
-		initFile(targetKeyDir + 'ca_' + id + '.crt', CFG.FILE.dir_keys + CFG.FILE.ca_def_crt, newInstanceItem, appData, wizardParams),
+		(isServer && wizardParams && wizardParams.useSharedCa === true) ? Promise.resolve('') : initFile(targetKeyDir + 'ca_' + id + '.crt', CFG.FILE.dir_keys + CFG.FILE.ca_def_crt, newInstanceItem, appData, wizardParams),
 		initFile(targetKeyDir + rolePrefix + id + '.crt', CFG.FILE.dir_keys + def_crt, newInstanceItem, appData, wizardParams),
 		initFile(targetKeyDir + rolePrefix + id + '.key', CFG.FILE.dir_keys + def_key, newInstanceItem, appData, wizardParams),
 		initFile(targetKeyDir + rolePrefix + id + '.tls2.key', CFG.FILE.dir_keys + def_tls, newInstanceItem, appData, wizardParams)
@@ -3313,7 +3454,7 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 	const selectDropdown = E('select', { 'class': 'cbi-input-select', 'style': 'width:100%; font-weight:bold; margin-top:10px; margin-bottom:5px;' });
 	existingClients.forEach(function (item) {
 		if (!item || !item.cn) return;
-		const expInfo = item.expiresAt ? (' (' + _('exp') + ': ' + item.expiresAt + ')') : '';
+		const expInfo = item.revoked ? (' (' + _('REVOKED') + ')') : (item.expiresAt ? (' (' + _('exp') + ': ' + item.expiresAt + ')') : '');
 		selectDropdown.appendChild(E('option', { 'value': 'existing:' + item.cn }, [ICON.MOBILE + ' ' + item.cn + expInfo]));
 	});
 	selectDropdown.appendChild(E('option', { 'value': 'create_new_client' }, [ICON.PLUS + ' ' + TXT.KEY.create_key_new_mobile]));
@@ -3569,7 +3710,8 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 			return;
 		}
 
-		const hasCaPrivateKey = Boolean(serverAssets.ca && /-----BEGIN[^\n]*PRIVATE KEY-----/.test(serverAssets.ca));
+		const usesSharedCa = isServerUsingSharedCa(serverAssets.conf);
+		const hasCaPrivateKey = usesSharedCa || Boolean(serverAssets.ca && /-----BEGIN[^\n]*PRIVATE KEY-----/.test(serverAssets.ca));
 		if (!hasCaPrivateKey) {
 			dupErrorBox.textContent = ICON.ERROR + _('CA Private Key is missing in ca_') + nextId + _('.crt. Imported server configs only contain the public CA certificate. To sign client certs here, append the CA Private Key via OpenVPN Keys -> Show, or issue certs on your external CA.');
 			dupErrorBox.style.display = 'block';
@@ -3615,8 +3757,9 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 			modalConfirmBtn.textContent = TXT.INFO.export_profile + '\u00A0\u00A0\u00A0' + ICON.DOWNLOAD;
 		};
 
+		const runMobKeygen = function (customSignArg) {
 		// Step 1: Run the standard Asynchronous Client Certificate generation pipeline
-		appData.keygenClass.executeAsynchronousKeyGen(nextId, appData.keygenClass.KEYTYPE.client_pki, appData.keygenClass.KEYTYPE.rsa2048_ec, chosenYears, finalizedCnName, '', statusFeedbackNode, secureFileCallbacks, async function (keygenSuccess, pkiPayload) {
+		appData.keygenClass.executeAsynchronousKeyGen(nextId, appData.keygenClass.KEYTYPE.client_pki, appData.keygenClass.KEYTYPE.rsa2048_ec, chosenYears, finalizedCnName, customSignArg, statusFeedbackNode, secureFileCallbacks, async function (keygenSuccess, pkiPayload) {
 			if (!keygenSuccess || !pkiPayload) {
 				modalCancelBtn.style.display = 'inline-block';
 				modalConfirmBtn.disabled = false;
@@ -3642,6 +3785,26 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 				await finishClientGen(pkiPayload, tlsPayload);
 			}, 'append');
 		}, 'fresh');
+		};
+
+		if (usesSharedCa) {
+			L.ui.hideModal();
+			appData.keygenClass.promptCaPassphraseModal(luci_app_openvpn_plus, _('Unlock Shared Router CA'), function (passHex) {
+				L.ui.showModal(ICON.MOBILE + ' ' + TXT.MSG.export_openvpn_connect_client_profile, [
+					E('div', { 'class': 'cbi-map' }, [
+						E('div', { 'class': 'cbi-section' }, [
+							statusFeedbackNode,
+							E('div', { 'style': 'text-align:right; margin-top:15px; border-top:1px solid var(--border-color-medium, #cbd5e1); padding-top:12px;' }, [
+								modalCancelBtn, modalConfirmBtn
+							])
+						])
+					])
+				]);
+				runMobKeygen('shared@' + passHex);
+			});
+		} else {
+			runMobKeygen('');
+		}
 	});
 };
 
@@ -4105,7 +4268,8 @@ const openSiteToSiteExportModal = function (instance_id, nextId, serverAssets, a
 		}
 
 		// Generate keys (for new office OR existing office without keys yet)
-		const hasCaPrivateKey = Boolean(serverAssets.ca && /-----BEGIN[^\n]*PRIVATE KEY-----/.test(serverAssets.ca));
+		const usesSharedCa = isServerUsingSharedCa(serverAssets.conf);
+		const hasCaPrivateKey = usesSharedCa || Boolean(serverAssets.ca && /-----BEGIN[^\n]*PRIVATE KEY-----/.test(serverAssets.ca));
 		if (!hasCaPrivateKey) {
 			errorDisplayNode.textContent = ICON.ERROR + _('CA Private Key is missing in ca_') + nextId + _('.crt.');
 			errorDisplayNode.style.display = 'block';
@@ -4160,7 +4324,8 @@ const openSiteToSiteExportModal = function (instance_id, nextId, serverAssets, a
 			modalConfirmBtn.textContent = TXT.INFO.export_profile + '\u00A0\u00A0\u00A0' + ICON.DOWNLOAD;
 		};
 
-		appData.keygenClass.executeAsynchronousKeyGen(nextId, appData.keygenClass.KEYTYPE.client_pki, appData.keygenClass.KEYTYPE.rsa2048_ec, chosenYears, targetCnName, '', statusFeedbackNode, secureFileCallbacks, async function (keygenSuccess, pkiPayload) {
+		const runS2sKeygen = function (customSignArg) {
+		appData.keygenClass.executeAsynchronousKeyGen(nextId, appData.keygenClass.KEYTYPE.client_pki, appData.keygenClass.KEYTYPE.rsa2048_ec, chosenYears, targetCnName, customSignArg, statusFeedbackNode, secureFileCallbacks, async function (keygenSuccess, pkiPayload) {
 			if (!keygenSuccess || !pkiPayload) {
 				modalCancelBtn.style.display = 'inline-block';
 				modalConfirmBtn.disabled = false;
@@ -4184,6 +4349,26 @@ const openSiteToSiteExportModal = function (instance_id, nextId, serverAssets, a
 				await finishS2sGen(pkiPayload, tlsPayload);
 			}, 'append');
 		}, 'fresh');
+		};
+
+		if (usesSharedCa) {
+			L.ui.hideModal();
+			appData.keygenClass.promptCaPassphraseModal(luci_app_openvpn_plus, _('Unlock Shared Router CA'), function (passHex) {
+				L.ui.showModal(ICON.ROUTING + TXT.MSG.lan_to_lan_profile_selection, [
+					E('div', { 'class': 'cbi-map' }, [
+						E('div', { 'class': 'cbi-section' }, [
+							statusFeedbackNode,
+							E('div', { 'style': 'text-align:right; margin-top:15px; border-top:1px solid var(--border-color-medium, #cbd5e1); padding-top:12px;' }, [
+								modalCancelBtn, modalConfirmBtn
+							])
+						])
+					])
+				]);
+				runS2sKeygen('shared@' + passHex);
+			});
+		} else {
+			runS2sKeygen('');
+		}
 	});
 };
 /**
@@ -4214,7 +4399,7 @@ const downloadClientOvpnProfile = async function (instance_id, instObj, customUc
 
 		// Read all 4 key files simultaneously in parallel
 		const keyFilesArray = await Promise.all([
-			readSafe(keyDir + 'ca_' + nextId + '.crt'),
+			readSafe(isServerUsingSharedCa(confRaw) ? '/etc/openvpn/ca/ca.crt' : (keyDir + 'ca_' + nextId + '.crt')),
 			readSafe(keyDir + rolePrefix + nextId + '.crt'),
 			readSafe(keyDir + rolePrefix + nextId + '.key'),
 			readSafe(keyDir + rolePrefix + nextId + '.tls2.key')
@@ -4675,12 +4860,21 @@ const renderStatusControlBox = function (ovpnInitialState, addServerBtn, addClie
 		E('span', {}, TXT.BTN.import_external)
 	]);
 
+	const openSharedCaBtn = E('button', {
+		'class': 'cbi-button cbi-button-neutral',
+		'style': 'text-shadow: none !important; white-space: nowrap; padding: 6px 16px; font-weight: bold; display: inline-flex; align-items: center; justify-content: center; gap: 8px;'
+	}, [
+		E('span', { 'style': 'font-size: 16px; line-height: 1;' }, ICON.SHIELD),
+		E('span', {}, _('Router CA / CRL'))
+	]);
+
 	// Right control container with a crisp vertical layout to stack buttons
 	const rightControlContainer = E('div', {
-		'style': 'display:flex; flex-direction:column; gap:12px; align-items:stretch; margin-left:auto;'
+		'style': 'display:flex; flex-direction:column; gap:10px; align-items:stretch; margin-left:auto;'
 	}, [
 		openWizardBtn,
 		openExternalImportBtn,
+		openSharedCaBtn,
 		btnEnableOpenVPN
 	]);
 
@@ -4739,6 +4933,11 @@ const renderStatusControlBox = function (ovpnInitialState, addServerBtn, addClie
 	openExternalImportBtn.addEventListener('click', function (ev) {
 		ev.preventDefault();
 		openExternalImportBtnClick(appData);
+	});
+
+	openSharedCaBtn.addEventListener('click', function (ev) {
+		ev.preventDefault();
+		openSharedCaManagerModal(appData);
 	});
 
 
@@ -5151,7 +5350,7 @@ const handleInstanceDeletion = function (instance_id, displayId, delBtn, dNotice
 /**
  * Shows the collapsible box containing all cryptographic key files, keeping control buttons always visible.
  */
-const renderKeysBox = function (instance_id, displayId, role, ovpnProfileBtn, keygenBackupBtn, appData, keyDir) {
+const renderKeysBox = function (instance_id, displayId, role, ovpnProfileBtn, keygenBackupBtn, appData, keyDir, isSharedCa) {
 	const activeKeyDir = keyDir || CFG.FILE.dir_keys;
 	const isServer = (role === OPENVPN.ROLE.SERVER);
 	const certLabel = isServer ? TXT.KEY.server_crt : TXT.KEY.client_crt;
@@ -5162,11 +5361,18 @@ const renderKeysBox = function (instance_id, displayId, role, ovpnProfileBtn, ke
 	const def_tls = isServer ? CFG.FILE.server_def_tls2 : CFG.FILE.client_def_tls2;
 	const rolePrefix = role + '_';
 
+	const caRowNode = isSharedCa
+		? E('div', { 'style': 'padding:4px 0; border-bottom:1px dashed var(--border-color-medium, #cbd5e1); font-size:12px;' }, [
+			ICON.POINT + TXT.KEY.ca + ': ',
+			E('strong', { 'style': 'color:var(--primary-color-high, #1976d2);' }, _('Shared Router CA (/etc/openvpn/ca/ca.crt)'))
+		])
+		: renderKeyButtons(ICON.POINT + TXT.KEY.ca + ' (ca_' + instance_id + '.crt)', 'ca_' + instance_id + '.crt', instance_id, displayId, CFG.FILE.ca_def_crt, role, appData, false, activeKeyDir);
+
 	// Create the detailed content wrapper for the key lines (Hidden by default)
 	const keysContentContainer = E('div', {
 		'style': 'margin-bottom:10px; display:none;'
 	}, [
-		renderKeyButtons(ICON.POINT + TXT.KEY.ca + ' (ca_' + instance_id + '.crt)', 'ca_' + instance_id + '.crt', instance_id, displayId, CFG.FILE.ca_def_crt, role, appData, false, activeKeyDir),
+		caRowNode,
 		renderKeyButtons(ICON.POINT + certLabel + ' (' + rolePrefix + instance_id + '.crt)', rolePrefix + instance_id + '.crt', instance_id, displayId, def_crt, role, appData, false, activeKeyDir),
 		renderKeyButtons(ICON.POINT + keyLabel + ' (' + rolePrefix + instance_id + '.key)', rolePrefix + instance_id + '.key', instance_id, displayId, def_key, role, appData, false, activeKeyDir),
 		(role === OPENVPN.ROLE.SERVER) ? renderKeyButtons(ICON.POINT + TXT.KEY.dh + ' (dh_' + instance_id + '.pem)', 'dh_' + instance_id + '.pem', instance_id, displayId, CFG.FILE.dh_def_pem, role, appData, false, activeKeyDir) : '',
@@ -5524,11 +5730,22 @@ const renderIssuedClientsBox = function (instance_id, instObj, displayId, keyDir
 				});
 			}
 
-			const expBtn = E('button', { 'class': 'btn cbi-button cbi-button-positive', 'style': 'margin-right:6px;' }, ICON.DOWNLOAD + _('Export / QR'));
-			expBtn.addEventListener('click', function (ev) {
-				ev.preventDefault();
-				downloadClientOvpnProfile(instance_id, instObj, displayId, appData, false, { preselectClientCn: item.cn });
-			});
+			const isSharedCa = isServerUsingSharedCa(confContent);
+			const isRevoked = Boolean(item.revoked);
+			const expBtn = !isRevoked ? E('button', { 'class': 'btn cbi-button cbi-button-positive', 'style': 'margin-right:6px;' }, ICON.DOWNLOAD + _('Export / QR')) : '';
+			if (expBtn) {
+				expBtn.addEventListener('click', function (ev) {
+					ev.preventDefault();
+					downloadClientOvpnProfile(instance_id, instObj, displayId, appData, false, { preselectClientCn: item.cn });
+				});
+			}
+			const revBtn = (isSharedCa && !isRevoked) ? E('button', { 'class': 'btn cbi-button cbi-button-neutral', 'style': 'margin-right:6px; color:var(--error-color-high, #f62b12); font-weight:bold;' }, _('Revoke')) : '';
+			if (revBtn) {
+				revBtn.addEventListener('click', function (ev) {
+					ev.preventDefault();
+					revokeClientCertificate(instance_id, keyDir, item.cn, appData);
+				});
+			}
 
 			const delBtn = E('button', { 'class': 'btn cbi-button cbi-button-remove' }, ICON.REMOVE + TXT.INFO.delete);
 			delBtn.addEventListener('click', async function (ev) {
@@ -5539,13 +5756,16 @@ const renderIssuedClientsBox = function (instance_id, instObj, displayId, keyDir
 				await deleteMobileClients(instance_id, keyDir, [item.cn]);
 			});
 
+			const expCell = isRevoked
+				? E('span', { 'style': 'color:var(--error-color-high, #f62b12); font-weight:bold; font-size:12px;' }, ICON.ERROR + _('REVOKED'))
+				: E('span', { 'style': 'font-family:monospace; font-size:12px;' }, item.expiresAt || '-');
 			tbody.appendChild(E('tr', { 'class': 'cbi-section-table-row' }, [
 				E('td', { 'style': 'font-family:monospace; font-weight:bold;' }, [ICON.MOBILE + ' ' + item.cn]),
 				E('td', { 'style': 'font-family:monospace; font-size:12px;' }, item.createdAt || '-'),
-				E('td', { 'style': 'font-family:monospace; font-size:12px;' }, item.expiresAt || '-'),
+				expCell,
 				E('td', {}, passBadge),
 				E('td', {}, ccdBadge),
-				E('td', { 'style': 'text-align:right; white-space:nowrap;' }, [passBtn, ccdBtn, expBtn, delBtn])
+				E('td', { 'style': 'text-align:right; white-space:nowrap;' }, [passBtn, ccdBtn, expBtn, revBtn, delBtn])
 			]));
 		});
 
@@ -5703,7 +5923,7 @@ const renderInstanceBox = function (s, idx, appData) {
 		ev.preventDefault();
 		// keygen on server profiles and backup on client profiles
 		if (role === OPENVPN.ROLE.SERVER) {
-			appData.keygenClass.openKeyGenModal(instance_id, instObj.displayName, role, appData, uciSaveApplyRestart, secureFileCallbacks, keyDir);
+			appData.keygenClass.openKeyGenModal(instance_id, instObj.displayName, role, appData, uciSaveApplyRestart, secureFileCallbacks, keyDir, isServerUsingSharedCa(confContent));
 		} else {
 			downloadClientOvpnProfile(instance_id, instObj, instObj.displayName, appData, true);
 		}
@@ -5807,7 +6027,7 @@ const renderInstanceBox = function (s, idx, appData) {
 
 			renderPortAlertBox(instObj, role, appData),
 
-			((isManualFw && confContent.indexOf('<ca>') !== -1)) ? '' : renderKeysBox(instance_id, displayId, role, ovpnProfileBtn, keygenBackupBtn, appData, keyDir),
+			((isManualFw && confContent.indexOf('<ca>') !== -1)) ? '' : renderKeysBox(instance_id, displayId, role, ovpnProfileBtn, keygenBackupBtn, appData, keyDir, isServerUsingSharedCa(confContent)),
 
 			showIssuedClientsBox ? renderIssuedClientsBox(instance_id, instObj, displayId, keyDir, appData, confContent, function (enableMfa) {
 				let curText = sanitizeInputText(txtArea.value);

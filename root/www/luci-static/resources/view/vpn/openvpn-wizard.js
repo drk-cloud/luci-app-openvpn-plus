@@ -297,7 +297,8 @@ const WIZARD_PARAMS_TEMPLATE = Object.freeze({
 	ccdDir: '',
 	initialClients: null,
 	serverCertYears: '10',
-	requireUserAuth: false
+	requireUserAuth: false,
+	useSharedCa: true
 });
 
 
@@ -1294,6 +1295,7 @@ const createServerInstance = async function (scenarioSelect, elements, protoSele
 		initialClients: Array.isArray(activeSubParams.initialClients) ? activeSubParams.initialClients : [],
 		serverCertYears: activeSubParams.serverCertYears || '10',
 		requireUserAuth: Boolean(activeSubParams.requireUserAuth),
+		useSharedCa: (activeSubParams.useSharedCa !== false),
 		role: OPENVPN.ROLE.SERVER,
 		port: internalPortVal,
 		portExtern: activeSubParams.isApMode ? externalPortVal : internalPortVal,
@@ -1341,6 +1343,10 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 		E('option', { 'value': '3' }, _('3 Years')),
 		E('option', { 'value': '5' }, _('5 Years')),
 		E('option', { 'value': '10', 'selected': 'selected' }, _('10 Years (Default)'))
+	]);
+	const caModeSelect = E('select', { 'class': 'cbi-input-select', 'style': 'width:100%; max-width:340px;' }, [
+		E('option', { 'value': 'shared', 'selected': 'selected' }, _('Shared Router CA (Recommended, supports CRL)')),
+		E('option', { 'value': 'dedicated' }, _('Dedicated Server CA (Standalone)'))
 	]);
 
 	const requireAuthCb = E('input', {
@@ -1506,7 +1512,11 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 			])
 		]),
 		E('div', { 'class': 'cbi-value' }, [
-			E('label', { 'class': 'cbi-value-title' }, _('Server / CA Validity')),
+			E('label', { 'class': 'cbi-value-title' }, _('Certificate Authority')),
+			E('div', { 'class': 'cbi-value-field' }, [caModeSelect])
+		]),
+		E('div', { 'class': 'cbi-value' }, [
+			E('label', { 'class': 'cbi-value-title' }, _('Server Cert Validity')),
 			E('div', { 'class': 'cbi-value-field' }, [serverYearsSelect])
 		]),
 		E('div', { 'class': 'cbi-value' }, [
@@ -1563,6 +1573,7 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 				strategy: radioRedirect.checked ? OPENVPN.STRATEGY.REDIRECT : OPENVPN.STRATEGY.STANDARD,
 				isApMode: portForwardingAlert.isAlertActive(),
 				serverCertYears: serverYearsSelect.value || '10',
+				useSharedCa: (caModeSelect.value === 'shared'),
 				requireUserAuth: requireAuthCb.checked,
 				initialClients: initialClients.slice()
 			};
@@ -1725,6 +1736,10 @@ const renderOptionSiteServer = function (portForwardingAlert, wizardData) {
 		});
 	});
 
+	const siteCaModeSelect = E('select', { 'class': 'cbi-input-select', 'style': 'width:100%; max-width:340px;' }, [
+		E('option', { 'value': 'shared', 'selected': 'selected' }, _('Shared Router CA (Recommended, supports CRL)')),
+		E('option', { 'value': 'dedicated' }, _('Dedicated Server CA (Standalone)'))
+	]);
 	const siteServerYearsSelect = E('select', { 'class': 'cbi-input-select', 'style': 'width:100%; max-width:220px;' }, [
 		E('option', { 'value': '1' }, _('1 Year')),
 		E('option', { 'value': '2' }, _('2 Years')),
@@ -1739,7 +1754,11 @@ const renderOptionSiteServer = function (portForwardingAlert, wizardData) {
 	containerNode.appendChild(addEntryBtn);
 	containerNode.appendChild(errorDisplayNode);
 	containerNode.appendChild(E('div', { 'class': 'cbi-value', 'style': 'margin-top:8px;' }, [
-		E('label', { 'class': 'cbi-value-title' }, _('Server / CA Validity')),
+		E('label', { 'class': 'cbi-value-title' }, _('Certificate Authority')),
+		E('div', { 'class': 'cbi-value-field' }, [siteCaModeSelect])
+	]));
+	containerNode.appendChild(E('div', { 'class': 'cbi-value', 'style': 'margin-top:8px;' }, [
+		E('label', { 'class': 'cbi-value-title' }, _('Server Cert Validity')),
 		E('div', { 'class': 'cbi-value-field' }, [siteServerYearsSelect])
 	]));
 
@@ -1790,6 +1809,7 @@ const renderOptionSiteServer = function (portForwardingAlert, wizardData) {
 				strategy: OPENVPN.STRATEGY.SITETOSITE,
 				isApMode: portForwardingAlert.isAlertActive(),
 				serverCertYears: siteServerYearsSelect.value || '10',
+				useSharedCa: (siteCaModeSelect.value === 'shared'),
 				clients: clients
 			};
 		}

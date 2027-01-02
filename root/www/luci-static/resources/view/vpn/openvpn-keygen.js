@@ -188,6 +188,209 @@ const sanitizeInputText = function (value) {
 };
 
 
+const stringToHex = function (str) {
+	const bytes = new TextEncoder().encode(String(str || ''));
+	return Array.from(bytes, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+};
+
+const getSharedCaStatus = async function (luciCb) {
+	try {
+		const res = await luciCb(['castatus']);
+		if (res && res.trim().startsWith('{')) {
+			return JSON.parse(res.trim());
+		}
+	} catch {}
+	return { initialized: false, encrypted: false, subject: '', expires: '', revokedCount: 0 };
+};
+
+const openInitSharedCaModal = function (luciCb, onInitialized) {
+	const cnInput = E('input', {
+		'type': 'text',
+		'class': 'cbi-input-text',
+		'autocomplete': 'off',
+		'name': 'ovpn_ca_cn_' + Date.now(),
+		'value': 'OpenWrt-Root-CA',
+		'style': 'width:100%; font-weight:bold;'
+	});
+	const yearsSelect = E('select', { 'class': 'cbi-input-select', 'style': 'width:100%; max-width:220px;' }, [
+		E('option', { 'value': '10' }, '10 ' + TXT.INFO.years),
+		E('option', { 'value': '20', 'selected': 'selected' }, '20 ' + TXT.INFO.years + ' (' + TXT.INFO.default + ')'),
+		E('option', { 'value': '30' }, '30 ' + TXT.INFO.years)
+	]);
+	const pass1Input = E('input', {
+		'type': 'password',
+		'class': 'cbi-input-text',
+		'autocomplete': 'new-password',
+		'name': 'ovpn_ca_pw1_' + Date.now(),
+		'readonly': 'readonly',
+		'placeholder': _('CA Password (required, min 4 chars)'),
+		'style': 'width:100%; font-family:monospace;'
+	});
+	const pass2Input = E('input', {
+		'type': 'password',
+		'class': 'cbi-input-text',
+		'autocomplete': 'new-password',
+		'name': 'ovpn_ca_pw2_' + Date.now(),
+		'readonly': 'readonly',
+		'placeholder': _('Confirm CA Password'),
+		'style': 'width:100%; font-family:monospace;'
+	});
+	setTimeout(function () {
+		pass1Input.readOnly = false;
+		pass2Input.readOnly = false;
+	}, 200);
+
+	const errBox = E('div', {
+		'style': 'display:none; margin-top:10px; padding:8px 10px; border-left:4px solid var(--error-color-high, #f62b12); background:color-mix(in srgb, var(--error-color-high, #f62b12) 12%, transparent); font-size:12px; font-weight:bold;'
+	});
+	const createBtn = E('button', { 'class': 'cbi-button cbi-button-action important', 'style': 'margin-right:10px;' }, _('Create Shared CA'));
+	const cancelBtn = E('button', { 'class': 'cbi-button cbi-button-neutral' }, TXT.BTN.cancel);
+
+	cancelBtn.addEventListener('click', L.ui.hideModal);
+	createBtn.addEventListener('click', async function (ev) {
+		ev.preventDefault();
+		errBox.style.display = 'none';
+		const cleanCn = sanitizeInputLine(cnInput.value).replace(/[^a-zA-Z0-9._-]/g, '_');
+		const p1 = String(pass1Input.value || '').replace(/[\r\n]/g, '');
+		const p2 = String(pass2Input.value || '').replace(/[\r\n]/g, '');
+		if (!cleanCn || cleanCn.length < 2) {
+			errBox.textContent = ICON.ERROR + _('Invalid CA Common Name (letters, numbers, _, -, .).');
+			errBox.style.display = 'block';
+			return;
+		}
+		if (p1.length < 4) {
+			errBox.textContent = ICON.ERROR + _('CA password must be at least 4 characters.');
+			errBox.style.display = 'block';
+			return;
+		}
+		if (p1 !== p2) {
+			errBox.textContent = ICON.ERROR + _('Passwords do not match.');
+			errBox.style.display = 'block';
+			return;
+		}
+		createBtn.disabled = true;
+		cancelBtn.disabled = true;
+		createBtn.textContent = TXT.BTN.saving;
+		const passHex = stringToHex(p1);
+		const res = await luciCb(['initsharedca', cleanCn, yearsSelect.value || '20', passHex]);
+		if (res && res.indexOf('SUCCESS:') === 0) {
+			L.ui.hideModal();
+			if (typeof onInitialized === 'function') onInitialized(passHex);
+		} else {
+			createBtn.disabled = false;
+			cancelBtn.disabled = false;
+			createBtn.textContent = _('Create Shared CA');
+			errBox.textContent = ICON.ERROR + (res || 'Failed to initialize Shared CA');
+			errBox.style.display = 'block';
+		}
+	});
+
+	L.ui.showModal(_('Initialize Shared Router CA'), [
+		E('div', { 'class': 'cbi-map' }, [
+			E('div', { 'class': 'cbi-section' }, [
+				E('div', { 'style': 'margin-bottom:12px; padding:10px; border-left:4px solid var(--warn-color-high, #efbd0b); background:color-mix(in srgb, var(--warn-color-high, #efbd0b) 15%, transparent); font-size:12px; line-height:1.5;' },
+					ICON.WARNING + _('The Shared CA private key (ca.key) will be encrypted with AES-256 using this password. Keep it safe: without it you cannot sign or revoke certificates.')
+				),
+				E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, _('CA Common Name')),
+					E('div', { 'class': 'cbi-value-field' }, [cnInput])
+				]),
+				E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, _('CA Validity')),
+					E('div', { 'class': 'cbi-value-field' }, [yearsSelect])
+				]),
+				E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, _('CA Password')),
+					E('div', { 'class': 'cbi-value-field' }, [pass1Input])
+				]),
+				E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, _('Confirm Password')),
+					E('div', { 'class': 'cbi-value-field' }, [pass2Input, errBox])
+				]),
+				E('div', { 'style': 'text-align:right; margin-top:15px; border-top:1px solid var(--border-color-medium, #cbd5e1); padding-top:12px;' }, [
+					createBtn, cancelBtn
+				])
+			])
+		])
+	]);
+};
+
+const promptCaPassphraseModal = async function (luciCb, titleText, onVerified, onCancel) {
+	const status = await getSharedCaStatus(luciCb);
+	if (!status.initialized) {
+		openInitSharedCaModal(luciCb, onVerified);
+		return;
+	}
+	const passInput = E('input', {
+		'type': 'password',
+		'class': 'cbi-input-text',
+		'autocomplete': 'new-password',
+		'name': 'ovpn_capass_' + Date.now(),
+		'readonly': 'readonly',
+		'placeholder': _('Enter Shared CA Password'),
+		'style': 'flex:1; font-family:monospace; font-weight:bold;'
+	});
+	setTimeout(function () { passInput.readOnly = false; }, 200);
+	const eyeBtn = E('button', {
+		'class': 'cbi-button cbi-button-neutral',
+		'style': 'padding:0 10px; font-weight:bold;',
+		'click': function (ev) { ev.preventDefault(); passInput.type = (passInput.type === 'password') ? 'text' : 'password'; }
+	}, ['*']);
+	const errBox = E('div', {
+		'style': 'display:none; margin-top:8px; padding:8px; border-left:4px solid var(--error-color-high, #f62b12); background:color-mix(in srgb, var(--error-color-high, #f62b12) 12%, transparent); font-size:12px; font-weight:bold;'
+	});
+	const okBtn = E('button', { 'class': 'cbi-button cbi-button-action important', 'style': 'margin-right:10px;' }, _('Unlock & Continue'));
+	const cancelBtn = E('button', { 'class': 'cbi-button cbi-button-neutral' }, TXT.BTN.cancel);
+
+	cancelBtn.addEventListener('click', function () {
+		L.ui.hideModal();
+		if (typeof onCancel === 'function') onCancel();
+	});
+	okBtn.addEventListener('click', async function (ev) {
+		ev.preventDefault();
+		errBox.style.display = 'none';
+		const raw = String(passInput.value || '').replace(/[\r\n]/g, '');
+		if (!raw) {
+			errBox.textContent = ICON.ERROR + _('Please enter CA password.');
+			errBox.style.display = 'block';
+			return;
+		}
+		okBtn.disabled = true;
+		const passHex = stringToHex(raw);
+		const res = await luciCb(['verifycapass', passHex]);
+		if (res && res.indexOf('SUCCESS:') === 0) {
+			L.ui.hideModal();
+			if (typeof onVerified === 'function') onVerified(passHex);
+		} else {
+			okBtn.disabled = false;
+			errBox.textContent = ICON.ERROR + _('Wrong CA password.');
+			errBox.style.display = 'block';
+			passInput.focus();
+		}
+	});
+
+	L.ui.showModal(titleText || _('CA Password Required'), [
+		E('div', { 'class': 'cbi-map' }, [
+			E('div', { 'class': 'cbi-section' }, [
+				E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, _('Shared CA')),
+					E('div', { 'class': 'cbi-value-field', 'style': 'font-family:monospace; font-size:12px; padding-top:6px;' }, status.subject || 'OpenWrt Shared CA')
+				]),
+				E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, _('CA Password')),
+					E('div', { 'class': 'cbi-value-field' }, [
+						E('div', { 'style': 'display:flex; gap:6px;' }, [passInput, eyeBtn]),
+						errBox
+					])
+				]),
+				E('div', { 'style': 'text-align:right; margin-top:15px; border-top:1px solid var(--border-color-medium, #cbd5e1); padding-top:12px;' }, [
+					okBtn, cancelBtn
+				])
+			])
+		])
+	]);
+};
+
 /**
  * --- KEY EDITOR ---
  */
@@ -532,16 +735,19 @@ const executeAsynchronousKeyGen = function (instance_id, active_mode, rawBitsSel
 	let bits = KEYTYPE.b2048;
 	let pollCount = 0;
 
+	const isSharedCaMode = ((active_mode === KEYTYPE.pki || active_mode === KEYTYPE.client_pki) && rawCustom.indexOf('shared@') === 0);
 	let currentPkiStep = 0;
 	let backendType = active_mode;
 	if (active_mode === KEYTYPE.pki) {
-		// on pki start with ca
-		backendType = KEYTYPE.ca;
-		currentPkiStep = 1;
+		if (isSharedCaMode) {
+			backendType = KEYTYPE.server_key;
+			currentPkiStep = 2;
+		} else {
+			backendType = KEYTYPE.ca;
+			currentPkiStep = 1;
+		}
 	} else if (active_mode === KEYTYPE.client_pki) {
-		// set the initial backend execution type trigger command for the client key pair
 		backendType = KEYTYPE.client_key;
-		// client_pki will skip step 1 (CA) since it derives assets directly from the server's existing CA
 		currentPkiStep = 2;
 	}
 
@@ -572,10 +778,13 @@ const executeAsynchronousKeyGen = function (instance_id, active_mode, rawBitsSel
 	}
 
 	// Run the system command to start the key background script
-	secureFileCallbacks.luci_app_openvpn_plus([CFG.LIBEXEC.keygen, backendType, instance_id, caBits, days, targetCnName, step1Custom]);
+	const initBits = (isSharedCaMode && active_mode === KEYTYPE.pki) ? bits : caBits;
+	const initCustom = isSharedCaMode ? '' : step1Custom;
+	const finalSignCustom = isSharedCaMode ? rawCustom : step3Custom;
+	secureFileCallbacks.luci_app_openvpn_plus([CFG.LIBEXEC.keygen, backendType, instance_id, initBits, days, targetCnName, initCustom]);
 
 	if (active_mode === KEYTYPE.pki) {
-		accumulatedPkiLog = ICON.ARROW + TXT.KEY.pki_step1 + '\n';
+		accumulatedPkiLog = ICON.ARROW + (isSharedCaMode ? TXT.KEY.pki_step2 : TXT.KEY.pki_step1) + '\n';
 		statusOutputNode.value = accumulatedPkiLog;
 	} else if (active_mode === KEYTYPE.client_pki) {
 		// Set initial status logging output text message for the client workflow track
@@ -633,7 +842,7 @@ const executeAsynchronousKeyGen = function (instance_id, active_mode, rawBitsSel
 								const displayStepText = (active_mode === KEYTYPE.client_pki) ? TXT.KEY.signing_client_using_server_ca : TXT.KEY.pki_step3;
 								accumulatedPkiLog += finalBeautifiedLog + log_separator_line + ICON.ARROW + displayStepText + '\n';
 
-								secureFileCallbacks.luci_app_openvpn_plus([CFG.LIBEXEC.keygen, backendType, instance_id, bits, days, targetCnName, step3Custom]);
+								secureFileCallbacks.luci_app_openvpn_plus([CFG.LIBEXEC.keygen, backendType, instance_id, bits, days, targetCnName, finalSignCustom]);
 
 							} else if (currentPkiStep === 3) {
 								pki_payload.cert = finalAsset;
@@ -642,22 +851,19 @@ const executeAsynchronousKeyGen = function (instance_id, active_mode, rawBitsSel
 								// Check if we need to read the CA file (only for client_pki mode)
 								var caPromise;
 
-								if (active_mode === KEYTYPE.client_pki) {
-									// Check per-server directory first, then legacy /etc/openvpn/keys/
+								if (isSharedCaMode) {
+									caPromise = secureFileCallbacks.secureReadFile('/etc/openvpn/ca/ca.crt');
+								} else if (active_mode === KEYTYPE.client_pki) {
 									caPromise = secureFileCallbacks.secureReadFile('/etc/openvpn/' + instance_id + '/keys/ca_' + instance_id + '.crt').then(function (c) {
 										if (c && String(c).trim()) return c;
 										return secureFileCallbacks.secureReadFile(CFG.FILE.dir_keys + 'ca_' + instance_id + '.crt');
 									});
 								} else {
-									// Do not read the file, just send an empty string immediately
 									caPromise = Promise.resolve('');
 								}
 
-								// This part always runs, no matter what mode we are in
 								caPromise.then(function (liveCaContent) {
-
-									// Only save the CA content if we are in client_pki mode
-									if (active_mode === KEYTYPE.client_pki) {
+									if (active_mode === KEYTYPE.client_pki || isSharedCaMode) {
 										pki_payload.ca = String(liveCaContent || '').trim();
 									}
 
@@ -721,15 +927,19 @@ const executeAsynchronousKeyGen = function (instance_id, active_mode, rawBitsSel
 /**
  * Commits raw cryptographic key components or single key assets sequentially to disk storage.
  */
-const saveKeysToDisk = function (instance_id, active_mode, pkiPayload, singlePayload, secureFileCallbacks, customKeyDir) {
+const saveKeysToDisk = function (instance_id, active_mode, pkiPayload, singlePayload, secureFileCallbacks, customKeyDir, skipCaWrite) {
 	const activeKeyDir = customKeyDir || CFG.FILE.dir_keys;
 	if (active_mode === KEYTYPE.pki) {
-		if (!pkiPayload || !pkiPayload.ca || !pkiPayload.key || !pkiPayload.cert) {
+		if ((!skipCaWrite && !pkiPayload.ca) || !pkiPayload || !pkiPayload.key || !pkiPayload.cert) {
 			return Promise.reject(new Error('Incomplete multi-stage PKI suite payload buffer contents.'));
 		}
 
+		const caWritePromise = skipCaWrite
+			? Promise.resolve()
+			: secureFileCallbacks.secureWriteFile(activeKeyDir + 'ca_' + instance_id + '.crt', pkiPayload.ca.trim() + '\n');
+
 		// Write PKI certificates and keys sequentially to disk
-		return secureFileCallbacks.secureWriteFile(activeKeyDir + 'ca_' + instance_id + '.crt', pkiPayload.ca.trim() + '\n')
+		return caWritePromise
 			.then(function () {
 				return secureFileCallbacks.secureWriteFile(activeKeyDir + 'server_' + instance_id + '.key', pkiPayload.key.trim() + '\n');
 			})
@@ -854,9 +1064,13 @@ const openAutomatedPostKeyGenModal = async function (newInstanceItem, appData, w
 		L.ui.hideModal();
 	});
 
-	// Declared anonymous handler as ASYNC to authorize internal await callbacks.createInstance
-	yesBtn.addEventListener('click', async function (ev) {
-		ev.preventDefault();
+	const useSharedCa = Boolean(wizardParams && wizardParams.useSharedCa === true);
+	if (useSharedCa) {
+		noBtn.style.display = 'none';
+	}
+
+	const runServerAndClientsKeygen = async function (sharedPassHex) {
+		const sharedArg = sharedPassHex ? ('shared@' + sharedPassHex) : '';
 		yesBtn.style.display = 'none';
 		noBtn.style.display = 'none';
 		cancelBtn.style.display = 'none';
@@ -870,7 +1084,7 @@ const openAutomatedPostKeyGenModal = async function (newInstanceItem, appData, w
 
 		await callbacks.createInstance(newInstanceItem, appData, wizardParams);
 
-		executeAsynchronousKeyGen(instance_id, KEYTYPE.pki, KEYTYPE.rsa2048_ec, ((wizardParams && wizardParams.serverCertYears) ? String(wizardParams.serverCertYears) : "10"), cnName, '', progressTextArea, callbacks.secureFileCallbacks, function (pkiSuccess, pkiData, nullData) {
+		executeAsynchronousKeyGen(instance_id, KEYTYPE.pki, KEYTYPE.rsa2048_ec, ((wizardParams && wizardParams.serverCertYears) ? String(wizardParams.serverCertYears) : "10"), cnName, sharedArg, progressTextArea, callbacks.secureFileCallbacks, function (pkiSuccess, pkiData, nullData) {
 			if (!pkiSuccess || !pkiData) {
 				progressTextArea.value += '\n' + ICON.ERROR + ' PKI generation failed.';
 				closeBtn.disabled = false;
@@ -891,8 +1105,8 @@ const openAutomatedPostKeyGenModal = async function (newInstanceItem, appData, w
 				const targetKeyDir = (wizardParams && wizardParams.keyDir) ? wizardParams.keyDir : CFG.FILE.dir_keys;
 				const initClients = (wizardParams && Array.isArray(wizardParams.initialClients)) ? wizardParams.initialClients : [];
 				Promise.all([
-					saveKeysToDisk(instance_id, KEYTYPE.pki, pkiData, null, callbacks.secureFileCallbacks, targetKeyDir),
-					saveKeysToDisk(instance_id, KEYTYPE.server_tls2, null, tlsData, callbacks.secureFileCallbacks, targetKeyDir)
+					saveKeysToDisk(instance_id, KEYTYPE.pki, pkiData, null, callbacks.secureFileCallbacks, targetKeyDir, useSharedCa),
+					saveKeysToDisk(instance_id, KEYTYPE.server_tls2, null, tlsData, callbacks.secureFileCallbacks, targetKeyDir, false)
 				]).then(async function () {
 					progressTextArea.value += '\n' + ICON.SAVE + ' ' + TXT.KEY.pki_saved + '\n' + ICON.SAVE + ' ' + TXT.KEY.tls_key_saved;
 					progressTextArea.scrollTop = progressTextArea.scrollHeight;
@@ -906,7 +1120,7 @@ const openAutomatedPostKeyGenModal = async function (newInstanceItem, appData, w
 							progressTextArea.value += '\n\n--------------------------------------------------\n' + ICON.ARROW + ' Generating initial client (' + (ci + 1) + '/' + initClients.length + '): ' + clientCn + ' (' + clientYears + 'y)\n';
 							progressTextArea.scrollTop = progressTextArea.scrollHeight;
 							const cPki = await new Promise(function (res) {
-								executeAsynchronousKeyGen(instance_id, KEYTYPE.client_pki, KEYTYPE.rsa2048_ec, clientYears, clientCn, '', progressTextArea, callbacks.secureFileCallbacks, function (ok, payload) {
+								executeAsynchronousKeyGen(instance_id, KEYTYPE.client_pki, KEYTYPE.rsa2048_ec, clientYears, clientCn, sharedArg, progressTextArea, callbacks.secureFileCallbacks, function (ok, payload) {
 									res(ok ? payload : null);
 								}, 'append');
 							});
@@ -938,6 +1152,26 @@ const openAutomatedPostKeyGenModal = async function (newInstanceItem, appData, w
 				});
 			}, 'append');
 		}, 'fresh');
+	};
+
+	yesBtn.addEventListener('click', function (ev) {
+		ev.preventDefault();
+		if (useSharedCa) {
+			L.ui.hideModal();
+			promptCaPassphraseModal(callbacks.secureFileCallbacks.luci_app_openvpn_plus, _('Unlock Shared Router CA'), function (passHex) {
+				L.ui.showModal(TXT.KEY.add_server_instance + (cnName ? ': ' + cnName : ' (' + instance_id + ')'), [
+					E('div', { 'class': 'cbi-map' }, [
+						E('div', { 'class': 'cbi-section' }, [
+							progressTextArea,
+							buttonContainer
+						])
+					])
+				]);
+				runServerAndClientsKeygen(passHex);
+			});
+		} else {
+			runServerAndClientsKeygen('');
+		}
 	});
 
 	closeBtn.addEventListener('click', function (ev) {
@@ -1082,7 +1316,7 @@ const createKeyGenUiElements = function (role, defaultName, appData) {
 /**
  * Connects all interactive timers, actions and file saving events
  */
-const setupKeyGenEvents = function (ui, instance_id, state, appData, uciSaveApplyRestartCallback, secureFileCallbacks, customKeyDir) {
+const setupKeyGenEvents = function (ui, instance_id, state, appData, uciSaveApplyRestartCallback, secureFileCallbacks, customKeyDir, isSharedCa) {
 	// Use ui.nodes.options to safely find the unique mode dropdown element layout
 	const modeSelect = (ui.nodes && ui.nodes.options) ? ui.nodes.options.querySelector('#' + CFG.ID.central_keygen_mode) : null;
 
@@ -1212,8 +1446,9 @@ const setupKeyGenEvents = function (ui, instance_id, state, appData, uciSaveAppl
 		ui.buttons.export.style.opacity = '0.5';
 		modeSelect.disabled = true;
 
+		const launchKeyGenRun = function (customArgToPass) {
 		// STEP 1: Start core asynchronous cryptographic generation
-		executeAsynchronousKeyGen(instance_id, state.mode, rawBitsSelection, selectedYears, finalCn, baseCustomArgs, ui.nodes.output, secureFileCallbacks, function (isSuccessful, pkiData, singleData) {
+		executeAsynchronousKeyGen(instance_id, state.mode, rawBitsSelection, selectedYears, finalCn, customArgToPass, ui.nodes.output, secureFileCallbacks, function (isSuccessful, pkiData, singleData) {
 			if (isSuccessful) {
 				// Scenario A: If a Site-to-Site client bundle is requested, chain the asymmetric client token derivation instantly
 				if (state.mode === KEYTYPE.client_pki) {
@@ -1265,6 +1500,19 @@ const setupKeyGenEvents = function (ui, instance_id, state, appData, uciSaveAppl
 				modeSelect.disabled = false;
 			}
 		}, 'fresh');
+		};
+
+		if (isSharedCa && state.mode === KEYTYPE.pki) {
+			ui.buttons.generate.disabled = false;
+			modeSelect.disabled = false;
+			promptCaPassphraseModal(secureFileCallbacks.luci_app_openvpn_plus, _('Unlock Shared Router CA'), function (passHex) {
+				ui.buttons.generate.disabled = true;
+				modeSelect.disabled = true;
+				launchKeyGenRun('shared@' + passHex);
+			});
+		} else {
+			launchKeyGenRun(baseCustomArgs);
+		}
 	});
 
 	// action listener reserved strictly for local disk writing configurations
@@ -1281,7 +1529,7 @@ const setupKeyGenEvents = function (ui, instance_id, state, appData, uciSaveAppl
 		ui.buttons.save.disabled = true;
 		ui.buttons.save.style.opacity = '0.5';
 
-		saveKeysToDisk(instance_id, state.mode, state.pkiData, state.singleData, secureFileCallbacks, customKeyDir)
+		saveKeysToDisk(instance_id, state.mode, state.pkiData, state.singleData, secureFileCallbacks, customKeyDir, Boolean(isSharedCa && state.mode === KEYTYPE.pki))
 			.then(function () {
 				state.hasSaved = true;
 				state.isGenerated = false;
@@ -1358,7 +1606,7 @@ const setupKeyGenEvents = function (ui, instance_id, state, appData, uciSaveAppl
 /**
  * Opens the key generator window to create keys and certificates (Slim and Modular)
  */
-const openKeyGenModal = function (instance_id, displayId, role, appData, uciSaveApplyRestartCallback, secureFileCallbacks, customKeyDir) {
+const openKeyGenModal = function (instance_id, displayId, role, appData, uciSaveApplyRestartCallback, secureFileCallbacks, customKeyDir, isSharedCa) {
 	// Create the configuration elements and buttons using our sub-routines
 	const ui = createKeyGenUiElements(role, displayId, appData);
 
@@ -1372,7 +1620,7 @@ const openKeyGenModal = function (instance_id, displayId, role, appData, uciSave
 	};
 
 	// Setup all interactive listeners and event routing logic
-	setupKeyGenEvents(ui, instance_id, state, appData, uciSaveApplyRestartCallback, secureFileCallbacks, customKeyDir);
+	setupKeyGenEvents(ui, instance_id, state, appData, uciSaveApplyRestartCallback, secureFileCallbacks, customKeyDir, Boolean(isSharedCa));
 
 	const reissueTopWarning = E('div', {
 		'style': 'margin-bottom:15px; padding:10px 12px; border-left:4px solid var(--error-color-high, #f62b12); background:color-mix(in srgb, var(--error-color-high, #f62b12) 10%, transparent); border-radius:4px; font-size:12px; font-weight:bold; line-height:1.5;'
@@ -1416,6 +1664,10 @@ const openKeyGenModal = function (instance_id, displayId, role, appData, uciSave
 return L.Class.extend({
 	KEYTYPE: KEYTYPE,
 	CRYPTO_TYPE: CRYPTO_TYPE,
+	stringToHex: stringToHex,
+	getSharedCaStatus: getSharedCaStatus,
+	openInitSharedCaModal: openInitSharedCaModal,
+	promptCaPassphraseModal: promptCaPassphraseModal,
 	getKeyMeta: getKeyMeta,
 	executeAsynchronousKeyGen: executeAsynchronousKeyGen,
 	openKeyEditorModal: openKeyEditorModal,

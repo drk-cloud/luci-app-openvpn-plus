@@ -75,7 +75,7 @@ const TXT = {
 		download_ovpn: _('Download (.ovpn)'),
 		enabled: _('Enabled'),
 		generating: _('Generating...'),
-		keygen: _('KeyGen'),
+		keygen: _('Reissue server keys'),
 		next: _('Next'),
 		ok: _('OK'),
 		processing: _('Processing...'),
@@ -98,8 +98,8 @@ const TXT = {
 		download_only_available_window_open: _('Download and QR code link are only available while this window is open.'),
 		edit_config: _('Edit Config file'),
 		export_connection_address_qr_code: _('This is the address your VPN clients will use to connect from the internet. Scan the QR code with your phone camera or use the link below to download your connection profile.'),
-		export_ovpn: _('Export (.ovpn)'),
-		export_openvpn_connect_client_profile: _('Export OpenVPN Connect Client Profile'),
+		export_ovpn: _('Create / Export Config'),
+		export_openvpn_connect_client_profile: _('Create / Export Client Profile'),
 		import_ovpn: _('Import (.ovpn)'),
 		import_openvpn_client_profile: _('Import OpenVPN Client Profile'),
 		import_profile: _('Import Profile'),
@@ -113,7 +113,7 @@ const TXT = {
 		backup_server_profile: _('Backup Server Profile'),
 		delete_remote_profile: _('Delete Remote Profile...'),
 		placeholder_cn_mobile: _('e.g. my-smartphone'),
-		please_assign_cn_name: _('Please assign a unique device name (Common Name) for this mobile profile:'),
+		please_assign_cn_name: _('Please assign a unique device name (Common Name) for this profile:'),
 		process_take_few_minutes: _('This automated initialization process can take a few minutes on your device...'),
 		scan_qr_code_with_camera: _('Scan QR Code with Mobile Phone Camera:'),
 		secure_temporary_profile_url: _('Secure Temporary Profile URL Field:'),
@@ -1425,27 +1425,7 @@ const generateServerConfig = async function (appData, newInstanceItem, wizardPar
 		});
 		config += '\n';
 
-		config += CFG.CONF.sitetosite_enable_script_comment + '\n';
-		config += 'script-security 2\n\n';
-
-		config += CFG.CONF.sitetosite_setenv_cname_comment + '\n';
-		targetClients.forEach(function (client, index) {
-			const num = index + 1;
-			const isClientIpv6 = (client.subnet.indexOf(':') !== -1);
-
-			config += CFG.CONF.setenv_client_cname_ + num + ' "' + client.commonName.trim() + '"\n';
-			if (isClientIpv6 === true) {
-				config += CFG.CONF.setenv_client_route_ + num + ' "iroute-ipv6 ' + client.subnet + (client.mask ? '/' + client.mask : '') + '"\n';
-			} else {
-				config += CFG.CONF.setenv_client_route_ + num + ' "iroute ' + client.subnet + ' ' + client.mask + '"\n';
-			}
-		});
-		config += '\n';
-
-		if (targetClients.length > 0) {
-			config += CFG.CONF.sitetosite_client_connect_comment + '\n';
-			config += 'client-connect "' + CFG.LIBEXEC.luci_app_openvpn_plus + ' ' + CFG.LIBEXEC.iroute + '"' + '\n\n';
-		}
+		config += '# Client iroute directives are stored per client inside CCD\n\n';
 
 		// Find local LAN network details of this server to push them back to clients
 		const localLan = await getLanIpMask(true);
@@ -1684,79 +1664,181 @@ const openCcdEditorModal = async function (instance_id, ccdDir, cn, onSaved) {
 	textArea.focus();
 };
 
-const renderCcdOverridesBox = function (instance_id, confContent, ccdDir, appData, onEnableCcd) {
+const renderCcdOverridesBox = function (instance_id, instObj, displayId, keyDir, confContent, ccdDir, appData, onEnableCcd) {
+	const isS2S = Boolean(instObj && instObj.serverSiteToSite);
 	const contentContainer = E('div', { 'style': 'display:none; margin-top:8px;' });
 	const summaryLine = E('div', {
 		'style': 'width:100%; display:block; font-size:11px; font-family:var(--font-monospace, monospace); color:color-mix(in srgb, var(--text-color-medium, #71717a) 85%, #0055ff); padding:4px 5px; margin-bottom:6px; white-space:normal; word-break:break-all;'
 	}, ICON.POINT + (ccdDir || _('CCD not configured yet')));
 	const toggleArrow = E('span', { 'style': 'margin-right:8px; font-size:11px; cursor:pointer; user-select:none;' }, '▶ ');
-	const legendTitle = E('span', {}, _('Client Overrides (CCD)'));
+	const legendTitle = E('span', {}, isS2S ? _('Issued Offices / CCD (0)') : _('Client Overrides (CCD)'));
 
 	const cnInput = E('input', {
 		'type': 'text',
 		'class': 'cbi-input-text',
+		'autocomplete': 'off',
 		'placeholder': _('Client CN (e.g. branch1)'),
 		'style': 'width:200px; font-family:monospace; margin-right:8px;'
 	});
 	const addCcdBtn = E('button', { 'class': 'btn cbi-button cbi-button-add', 'style': 'font-weight:bold;' }, ICON.PLUS + _('Add / Edit CCD'));
+	const addOfficeBtn = E('button', { 'class': 'btn cbi-button cbi-button-add', 'style': 'font-weight:bold; margin-right:8px;' }, ICON.PLUS + _('Add / Export Office'));
+	addOfficeBtn.addEventListener('click', function (ev) {
+		ev.preventDefault();
+		downloadClientOvpnProfile(instance_id, instObj, displayId, appData, false, { forceCreateMode: true });
+	});
 
 	const reloadCcd = async function () {
-		if (!ccdDir) {
+		contentContainer.innerHTML = '';
+
+		if (!ccdDir && !isS2S) {
 			legendTitle.textContent = _('Client Overrides (CCD: off)');
-			contentContainer.innerHTML = '';
 			const enBtn = E('button', { 'class': 'btn cbi-button cbi-button-action important' }, ICON.PLUS + _('Enable CCD Directory (/etc/openvpn/') + instance_id + '/ccd)');
-			enBtn.addEventListener('click', function (ev) {
-				ev.preventDefault();
-				if (typeof onEnableCcd === 'function') onEnableCcd();
-			});
+			enBtn.addEventListener('click', function (ev) { ev.preventDefault(); if (typeof onEnableCcd === 'function') onEnableCcd(); });
 			contentContainer.appendChild(E('div', { 'style': 'display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;' }, [
 				E('span', { 'style': 'font-size:12px; color:var(--text-color-medium, #71717a);' }, _('client-config-dir is not set in server config yet.')),
 				enBtn
 			]));
 			return;
 		}
-		const out = await luci_app_openvpn_plus(['listccd', ccdDir]);
-		const files = (out && !out.startsWith('ERROR:')) ? out.split('\n').map(function (s) { return s.trim(); }).filter(Boolean) : [];
-		legendTitle.textContent = _('Client Overrides (CCD: ') + files.length + ')';
-		contentContainer.innerHTML = '';
 
-		if (files.length === 0) {
-			summaryLine.textContent = ICON.POINT + ccdDir + ' (empty)';
-			contentContainer.appendChild(E('div', { 'style': 'font-style:italic; font-size:12px; margin-bottom:8px; color:var(--text-color-medium, #71717a);' }, _('No CCD override files in ') + ccdDir));
+		if (!ccdDir && isS2S && typeof onEnableCcd === 'function') {
+			const enBtn = E('button', { 'class': 'btn cbi-button cbi-button-action important' }, ICON.PLUS + _('Enable CCD Directory (/etc/openvpn/') + instance_id + '/ccd)');
+			enBtn.addEventListener('click', function (ev) { ev.preventDefault(); onEnableCcd(); });
+			contentContainer.appendChild(E('div', { 'style': 'margin-bottom:10px; padding:8px; border-left:4px solid var(--warn-color-high, #efbd0b); background:color-mix(in srgb, var(--warn-color-high, #efbd0b) 15%, transparent); display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;' }, [
+				E('span', { 'style': 'font-size:12px;' }, _('CCD folder is not enabled in server config yet.')),
+				enBtn
+			]));
+		}
+
+		const [regList, ccdOut] = await Promise.all([
+			loadClientRegistry(instance_id, keyDir),
+			ccdDir ? luci_app_openvpn_plus(['listccd', ccdDir]) : Promise.resolve('')
+		]);
+		const ccdFiles = (ccdOut && !ccdOut.startsWith('ERROR:')) ? ccdOut.split('\n').map(function (s) { return s.trim(); }).filter(Boolean) : [];
+		const ccdContents = await Promise.all(ccdFiles.map(function (f) { return secureReadFile(ccdDir + '/' + f); }));
+
+		const itemsMap = {};
+		const orderedNames = [];
+		const ensureEntry = function (cn) {
+			if (!cn) return null;
+			if (!itemsMap[cn]) {
+				itemsMap[cn] = { cn: cn, subnet: '-', createdAt: '', expiresAt: '', hasKeys: false, hasCcd: false };
+				orderedNames.push(cn);
+			}
+			return itemsMap[cn];
+		};
+
+		regList.forEach(function (r) {
+			if (!r || !r.cn) return;
+			const e = ensureEntry(r.cn);
+			e.createdAt = r.createdAt || '';
+			e.expiresAt = r.expiresAt || '';
+			e.hasKeys = Boolean(r.expiresAt);
+		});
+
+		ccdFiles.forEach(function (fname, idx) {
+			const e = ensureEntry(fname);
+			e.hasCcd = true;
+			const txt = ccdContents[idx] || '';
+			const im = txt.match(/^\s*i?route(?:-ipv6)?\s+([^\r\n]+)/m);
+			if (im && im[1]) e.subnet = im[1].trim();
+		});
+
+		// Legacy CLIENT_CNAME_N fallback
+		const legacyRe = /setenv\s+CLIENT_CNAME_(\d+)\s+"([^"]+)"/g;
+		let lm = legacyRe.exec(confContent || '');
+		while (lm !== null) {
+			const e = ensureEntry(lm[2].trim());
+			const rRe = new RegExp('setenv\\s+CLIENT_ROUTE_' + lm[1] + '\\s+"i?route(?:-ipv6)?\\s+([^"]+)"');
+			const rm = (confContent || '').match(rRe);
+			if (rm && rm[1] && e.subnet === '-') e.subnet = rm[1].trim();
+			lm = legacyRe.exec(confContent || '');
+		}
+
+		legendTitle.textContent = (isS2S ? _('Issued Offices / CCD (') : _('Client Overrides (CCD: ')) + orderedNames.length + ')';
+
+		if (orderedNames.length === 0) {
+			summaryLine.textContent = ICON.POINT + (ccdDir || '-') + ' (empty)';
+			contentContainer.appendChild(E('div', { 'style': 'font-style:italic; font-size:12px; margin-bottom:8px; color:var(--text-color-medium, #71717a);' }, _('No offices or CCD files configured yet.')));
 		} else {
-			summaryLine.textContent = ICON.POINT + ccdDir + '  |  ' + files.join(', ');
+			summaryLine.textContent = ICON.POINT + orderedNames.map(function (n) {
+				const it = itemsMap[n];
+				return n + (it.subnet !== '-' ? ' [' + it.subnet + ']' : '') + (it.expiresAt ? ' (exp: ' + it.expiresAt + ')' : '');
+			}).join('  |  ');
+
 			const tbody = E('tbody');
-			files.forEach(function (fname) {
-				const editBtn = E('button', { 'class': 'btn cbi-button cbi-button-action', 'style': 'margin-right:6px;' }, _('Edit CCD'));
-				editBtn.addEventListener('click', function (ev) {
-					ev.preventDefault();
-					openCcdEditorModal(instance_id, ccdDir, fname, reloadCcd);
-				});
+			orderedNames.forEach(function (name) {
+				const item = itemsMap[name];
+				const certBadge = item.hasKeys
+					? E('span', { 'style': 'font-family:monospace; font-size:12px;' }, item.expiresAt)
+					: E('span', { 'style': 'color:var(--warn-color-high, #eab308); font-size:12px; font-weight:bold;' }, _('Keys not issued yet'));
+				const ccdBadge = item.hasCcd
+					? E('span', { 'style': 'color:var(--primary-color-high, #1976d2); font-weight:bold; font-size:12px;' }, ICON.CHECK + _('Set'))
+					: E('span', { 'style': 'color:var(--text-color-medium, #71717a); font-size:12px;' }, '-');
+
+				const ccdBtn = ccdDir ? E('button', { 'class': 'btn cbi-button cbi-button-action', 'style': 'margin-right:6px;' }, _('CCD')) : '';
+				if (ccdBtn) {
+					ccdBtn.addEventListener('click', function (ev) {
+						ev.preventDefault();
+						openCcdEditorModal(instance_id, ccdDir, item.cn, reloadCcd);
+					});
+				}
+
+				const expBtn = (isS2S || item.hasKeys) ? E('button', { 'class': 'btn cbi-button cbi-button-positive', 'style': 'margin-right:6px;' }, ICON.DOWNLOAD + _('Create / Export')) : '';
+				if (expBtn) {
+					expBtn.addEventListener('click', function (ev) {
+						ev.preventDefault();
+						downloadClientOvpnProfile(instance_id, instObj, displayId, appData, false, { preselectOfficeCn: item.cn });
+					});
+				}
+
 				const delBtn = E('button', { 'class': 'btn cbi-button cbi-button-remove' }, ICON.REMOVE + TXT.INFO.delete);
 				delBtn.addEventListener('click', async function (ev) {
 					ev.preventDefault();
-					if (!window.confirm(_('Delete CCD file for "') + fname + '"?')) return;
-					await secureRemoveFile(ccdDir + '/' + fname);
-					reloadCcd();
+					if (!window.confirm(_('Delete ') + item.cn + _(' (keys, CCD, and route)?'))) return;
+					delBtn.disabled = true;
+					if (isS2S) {
+						await siteToSiteExportUpdateClients(instance_id, instance_id, [item.cn], '', '', appData);
+						uciSaveApplyRestart(instance_id);
+					} else {
+						if (ccdDir) await secureRemoveFile(ccdDir + '/' + item.cn);
+						if (item.hasKeys) await deleteMobileClients(instance_id, keyDir, [item.cn]);
+						reloadCcd();
+					}
 				});
+
 				tbody.appendChild(E('tr', { 'class': 'cbi-section-table-row' }, [
-					E('td', { 'style': 'font-family:monospace; font-weight:bold;' }, fname),
-					E('td', { 'style': 'font-family:monospace; font-size:11px;' }, ccdDir + '/' + fname),
-					E('td', { 'style': 'text-align:right; white-space:nowrap;' }, [editBtn, delBtn])
+					E('td', { 'style': 'font-family:monospace; font-weight:bold;' }, [ICON.OFFICE + ' ' + item.cn]),
+					E('td', { 'style': 'font-family:monospace; font-size:12px;' }, item.subnet),
+					E('td', { 'style': 'font-family:monospace; font-size:12px;' }, item.createdAt || '-'),
+					E('td', {}, certBadge),
+					E('td', {}, ccdBadge),
+					E('td', { 'style': 'text-align:right; white-space:nowrap;' }, [ccdBtn, expBtn, delBtn])
 				]));
 			});
+
 			contentContainer.appendChild(E('table', { 'class': 'table cbi-section-table', 'style': 'width:100%; margin-bottom:10px;' }, [
 				E('thead', {}, [
 					E('tr', { 'class': 'cbi-section-table-titles' }, [
-						E('th', { 'class': 'cbi-section-table-cell' }, _('Client (CN)')),
-						E('th', { 'class': 'cbi-section-table-cell' }, _('Path')),
+						E('th', { 'class': 'cbi-section-table-cell' }, _('Office / CN')),
+						E('th', { 'class': 'cbi-section-table-cell' }, _('Subnet')),
+						E('th', { 'class': 'cbi-section-table-cell' }, _('Issued')),
+						E('th', { 'class': 'cbi-section-table-cell' }, _('Expires')),
+						E('th', { 'class': 'cbi-section-table-cell' }, _('CCD')),
 						E('th', { 'class': 'cbi-section-table-cell', 'style': 'text-align:right;' }, _('Actions'))
 					])
 				]),
 				tbody
 			]));
 		}
-		contentContainer.appendChild(E('div', { 'style': 'display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-top:6px;' }, [cnInput, addCcdBtn]));
+
+		const footerRow = E('div', { 'style': 'display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-top:6px;' }, []);
+		if (isS2S) footerRow.appendChild(addOfficeBtn);
+		if (ccdDir) {
+			footerRow.appendChild(cnInput);
+			footerRow.appendChild(addCcdBtn);
+		}
+		contentContainer.appendChild(footerRow);
 	};
 
 	addCcdBtn.addEventListener('click', function (ev) {
@@ -1788,6 +1870,10 @@ const renderCcdOverridesBox = function (instance_id, confContent, ccdDir, appDat
 		}
 	}, [toggleArrow, ICON.ROUTING + ' ', legendTitle]);
 
+	document.addEventListener('ovpn-clients-updated', function (ev) {
+		if (ev && ev.detail && ev.detail.instanceId === instance_id) reloadCcd();
+	});
+
 	reloadCcd();
 
 	return E('fieldset', {
@@ -1798,7 +1884,6 @@ const renderCcdOverridesBox = function (instance_id, confContent, ccdDir, appDat
 		E('div', { 'class': 'cbi-section-node', 'style': 'padding:0 5px;' }, [contentContainer, summaryLine])
 	]);
 };
-
 const getInstanceKeyDir = function (instance_id, confContent) {
 	const uciKeyDir = L.uci.get(CFG.CMD.openvpn, instance_id, 'keydir');
 	if (uciKeyDir) {
@@ -1923,9 +2008,13 @@ const openSetClientPasswordModal = function (instance_id, keyDir, cn) {
 	const passInput = E('input', {
 		'type': 'password',
 		'class': 'cbi-input-text',
+		'autocomplete': 'new-password',
+		'name': 'ovpn_setpw_' + Date.now(),
+		'readonly': 'readonly',
 		'placeholder': _('Enter new password (min 4 chars)'),
 		'style': 'width:100%; font-family:var(--font-monospace, monospace); font-weight:bold;'
 	});
+	setTimeout(function () { passInput.readOnly = false; }, 200);
 	const toggleBtn = E('button', {
 		'class': 'cbi-button cbi-button-neutral',
 		'style': 'padding:0 10px; font-weight:bold;',
@@ -2187,6 +2276,17 @@ return [extConf];
 	const targetKeyDir = (wizardParams && wizardParams.keyDir) ? wizardParams.keyDir : (newInstanceItem.keyDir || getInstanceKeyDir(id, newInstanceItem.confContent));
 	if (isServer && targetKeyDir !== CFG.FILE.dir_keys) {
 		await luci_app_openvpn_plus(['mkdirserver', id]);
+	}
+	if (isServer && wizardParams && wizardParams.strategy === OPENVPN.STRATEGY.SITETOSITE && Array.isArray(wizardParams.clients)) {
+		const activeCcdDir = (wizardParams.ccdDir || newInstanceItem.ccdDir || ('/etc/openvpn/' + id + '/ccd')).replace(/\/+$/, '');
+		for (let ci = 0; ci < wizardParams.clients.length; ci++) {
+			const cl = wizardParams.clients[ci];
+			if (!cl || !cl.commonName || !cl.subnet) continue;
+			const ccdBody = (cl.subnet.indexOf(':') !== -1)
+				? ('iroute-ipv6 ' + cl.subnet + (cl.mask ? '/' + cl.mask : '') + '\n')
+				: ('iroute ' + cl.subnet + ' ' + cl.mask + '\n');
+			await secureWriteFile(activeCcdDir + '/' + cl.commonName.trim(), ccdBody);
+		}
 	}
 
 	// Push all tasks into an array to fire them simultaneously
@@ -3234,15 +3334,25 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 	const cnInput = E('input', {
 		'type': 'text',
 		'class': 'cbi-input-text',
+		'autocomplete': 'off',
+		'name': 'ovpn_mob_cn_' + Date.now(),
+		'readonly': 'readonly',
 		'style': 'width:100%; font-weight:bold;',
 		'placeholder': TXT.MSG.placeholder_cn_mobile
 	});
 	const passInput = E('input', {
 		'type': 'password',
 		'class': 'cbi-input-text',
+		'autocomplete': 'new-password',
+		'name': 'ovpn_mob_pw_' + Date.now(),
+		'readonly': 'readonly',
 		'style': 'flex:1; font-weight:bold; font-family:var(--font-monospace, monospace);',
 		'placeholder': _('Password (required, min 4 chars)')
 	});
+	setTimeout(function () {
+		cnInput.readOnly = false;
+		passInput.readOnly = false;
+	}, 200);
 	const passEyeBtn = E('button', {
 		'class': 'cbi-button cbi-button-neutral',
 		'style': 'padding:0 10px; font-weight:bold;',
@@ -3538,201 +3648,194 @@ const openMobileExportModal = function (instance_id, nextId, serverAssets, final
 /**
  * Update or delete the clients on a site-to-site export config file
  */
-const siteToSiteExportUpdateClients = async function (instance_id, nextId, targetCnName, targetSub, targetMask) {
-	// Read the current configuration file from disk memory
+const siteToSiteExportUpdateClients = async function (instance_id, nextId, targetCnName, targetSub, targetMask, appData) {
 	const currentConfigText = await secureReadFile(CFG.FILE.dir_cfg + nextId + '.conf');
 	const lines = currentConfigText ? currentConfigText.split('\n') : [];
-
-	// Create an empty array to collect all clean existing offices
-	let collectedOffices = [];
-
-	// Regular expressions to find office names and real networks inside the file lines
-	const cnameRegex = /setenv\s+CLIENT_CNAME_(\d+)\s+"([^"]+)"/;
-	const realNetRegex = /setenv\s+CLIENT_ROUTE_\d+\s+"i?route(?:-ipv6)?\s+([^\s"]+)(?:\s+([^\s"]+))?"/;
+	const keyDir = getInstanceKeyDir(instance_id, currentConfigText || '');
+	let ccdDir = getInstanceCcdDir(instance_id, currentConfigText || '');
+	if (!ccdDir) {
+		await luci_app_openvpn_plus(['mkdirserver', instance_id]);
+		ccdDir = '/etc/openvpn/' + instance_id + '/ccd';
+		L.uci.set(CFG.CMD.openvpn, instance_id, 'ccddir', ccdDir);
+	}
 
 	const isArrayInput = Array.isArray(targetCnName);
 
-	// STEP A: Loop through all lines to find CLIENT_CNAME and their index numbers
+	// Migrate any legacy CLIENT_CNAME_N / CLIENT_ROUTE_N entries into CCD files
+	const legacyOffices = [];
+	const cnameRegex = /setenv\s+CLIENT_CNAME_(\d+)\s+"([^"]+)"/;
+	const realNetRegex = /setenv\s+CLIENT_ROUTE_\d+\s+"i?route(?:-ipv6)?\s+([^\s"]+)(?:\s+([^\s"]+))?"/;
 	for (let l = 0; l < lines.length; l++) {
-		const line = lines[l].trim();
-		const cnameMatch = line.match(cnameRegex);
-		if (cnameMatch) {
-			const currentNum = cnameMatch[1]; // The X inside CLIENT_CNAME_X
-			const currentName = cnameMatch[2].trim(); // The actual office name string
-			if (currentName) {
-				collectedOffices.push({
-					num: currentNum,
-					commonName: currentName,
-					fullRealNet: ''
-				});
-			}
+		const cm = lines[l].trim().match(cnameRegex);
+		if (cm && cm[2] && cm[2].trim()) {
+			legacyOffices.push({ num: cm[1], commonName: cm[2].trim(), fullRealNet: '' });
 		}
 	}
-
-	// STEP B: Loop through our found offices and find the matching CLIENT_ROUTE anywhere in the text
-	collectedOffices.forEach(function (office) {
+	for (let o = 0; o < legacyOffices.length; o++) {
+		const off = legacyOffices[o];
 		for (let i = 0; i < lines.length; i++) {
-			if (lines[i].indexOf('CLIENT_ROUTE_' + office.num) !== -1) {
-				const netMatch = lines[i].match(realNetRegex);
-				if (netMatch) {
-					// Reconstruct the network identifier string safely for both IPv4 and IPv6
-					office.fullRealNet = netMatch[1] + (netMatch[2] ? ' ' + netMatch[2] : '');
+			if (lines[i].indexOf('CLIENT_ROUTE_' + off.num) !== -1) {
+				const nm = lines[i].match(realNetRegex);
+				if (nm) {
+					off.fullRealNet = nm[1] + (nm[2] ? ' ' + nm[2] : '');
 					break;
 				}
 			}
 		}
-	});
-
-	// STEP C: Filter out all offices that do not have both a name and a network string
-	collectedOffices = collectedOffices.filter(function (office) {
-		return office.commonName && office.fullRealNet;
-	});
-
-	// STEP D: Handle Array Input (DELETE Mode) or String Input (ADD Mode)
-	if (isArrayInput === true) {
-		// Convert all target names to lowercase for safe matching
-		const lowercaseTargets = targetCnName.map(function (name) {
-			return name.toLowerCase();
-		});
-
-		// Filter out the offices that match any name inside our deletion array
-		collectedOffices = collectedOffices.filter(function (office) {
-			return lowercaseTargets.indexOf(office.commonName.toLowerCase()) === -1;
-		});
-	} else {
-		// Standard path: Push the new office straight into our collection array
-		collectedOffices.push({
-			num: '',
-			commonName: targetCnName,
-			fullRealNet: (targetSub.indexOf(':') !== -1) ? (targetSub + '/' + (targetMask || '64')) : (targetSub + ' ' + targetMask)
-		});
+		if (off.commonName && off.fullRealNet) {
+			const existingCcd = await secureReadFile(ccdDir + '/' + off.commonName);
+			if (!existingCcd || !existingCcd.trim()) {
+				const dirWord = (off.fullRealNet.indexOf(':') !== -1) ? 'iroute-ipv6 ' : 'iroute ';
+				await secureWriteFile(ccdDir + '/' + off.commonName, dirWord + off.fullRealNet + '\n');
+			}
+		}
 	}
 
-	// Create an empty array for the clean base server configuration lines
+	// Collect routes to remove (when deleting offices)
+	const subnetsToRemove = [];
+	if (isArrayInput === true) {
+		const lowerDel = targetCnName.map(function (n) { return String(n).toLowerCase(); });
+		for (let d = 0; d < targetCnName.length; d++) {
+			const delCn = targetCnName[d];
+			const ccdContent = await secureReadFile(ccdDir + '/' + delCn);
+			if (ccdContent) {
+				ccdContent.split('\n').forEach(function (cl) {
+					const im = cl.trim().match(/^i?route(?:-ipv6)?\s+(\S+)(?:\s+(\S+))?/i);
+					if (im) {
+						subnetsToRemove.push(im[1] + (im[2] ? ' ' + im[2] : ''));
+					}
+				});
+			}
+			await secureRemoveFile(ccdDir + '/' + delCn);
+		}
+		legacyOffices.forEach(function (off) {
+			if (lowerDel.indexOf(off.commonName.toLowerCase()) !== -1 && off.fullRealNet) {
+				subnetsToRemove.push(off.fullRealNet);
+			}
+		});
+		await deleteMobileClients(instance_id, keyDir, targetCnName);
+	} else if (targetCnName && targetSub) {
+		const isV6 = (targetSub.indexOf(':') !== -1);
+		const irouteLine = isV6 ? ('iroute-ipv6 ' + targetSub + '/' + (targetMask || '64')) : ('iroute ' + targetSub + ' ' + targetMask);
+		const oldCcd = await secureReadFile(ccdDir + '/' + targetCnName);
+		const keptCcdLines = oldCcd ? oldCcd.split('\n').filter(function (l) {
+			const t = l.trim();
+			return t && !/^iroute(?:-ipv6)?\s+/i.test(t);
+		}) : [];
+		keptCcdLines.unshift(irouteLine);
+		await secureWriteFile(ccdDir + '/' + targetCnName, keptCcdLines.join('\n') + '\n');
+	}
+
+	// Rebuild .conf without legacy CLIENT_CNAME_*/CLIENT_ROUTE_*/client-connect iroute
 	const cleanedLines = [];
+	let hasCcdDirective = false;
+	const newRouteLine = (!isArrayInput && targetSub)
+		? ((targetSub.indexOf(':') !== -1) ? ('route-ipv6 ' + targetSub + '/' + (targetMask || '64')) : ('route ' + targetSub + ' ' + targetMask))
+		: '';
+	let newRouteAlreadyExists = false;
 
-	// Setup state flags for our placeholder positioning markers
-	let systemRouteFound = false;
-	let clientEnvFound = false;
-
-	const system_route_marker = 'system_route_marker';
-	const client_env_marker = 'client_env_marker';
-
-	// Loop through all lines, strip old dynamic entries and place strategic markers
 	for (let l = 0; l < lines.length; l++) {
-		const currentLineTrimmed = lines[l].trim();
-
-		// Check for the very first naked system route line to insert our marker
-		if ((currentLineTrimmed.indexOf('route ') === 0 || currentLineTrimmed.indexOf('route-ipv6 ') === 0) && currentLineTrimmed.indexOf('push') === -1 && !systemRouteFound) {
-			systemRouteFound = true;
-			cleanedLines.push(system_route_marker);
+		const trimL = lines[l].trim();
+		if (trimL.indexOf(CFG.CONF.setenv_client_cname_) === 0 ||
+			trimL.indexOf(CFG.CONF.setenv_client_route_) === 0 ||
+			trimL.indexOf(CFG.CONF.sitetosite_enable_script_comment) === 0 ||
+			trimL.indexOf(CFG.CONF.sitetosite_setenv_cname_comment) === 0 ||
+			trimL.indexOf(CFG.CONF.sitetosite_client_connect_comment) === 0 ||
+			/^client-connect\s+.*iroute/i.test(trimL)) {
 			continue;
 		}
-
-		// Check for the very first client environment line to insert our marker
-		if (currentLineTrimmed.indexOf(CFG.CONF.setenv_client_cname_) === 0 && !clientEnvFound) {
-			clientEnvFound = true;
-			cleanedLines.push(client_env_marker);
-			continue;
+		if (/^client-config-dir\s+/i.test(trimL)) {
+			hasCcdDirective = true;
 		}
-
-		// ONLY skip the explicit dynamic blocks to clean up old data entries
-		if ((currentLineTrimmed.indexOf('route ') === 0 && currentLineTrimmed.indexOf('push') === -1) ||
-			currentLineTrimmed.indexOf('route-ipv6 ') === 0 ||
-			currentLineTrimmed.indexOf(CFG.CONF.setenv_client_cname_) === 0 ||
-			currentLineTrimmed.indexOf(CFG.CONF.setenv_client_route_) === 0) {
-			continue;
+		if (isArrayInput && (trimL.indexOf('route ') === 0 || trimL.indexOf('route-ipv6 ') === 0)) {
+			let dropRoute = false;
+			for (let r = 0; r < subnetsToRemove.length; r++) {
+				if (trimL === ('route ' + subnetsToRemove[r]) || trimL === ('route-ipv6 ' + subnetsToRemove[r])) {
+					dropRoute = true;
+					break;
+				}
+			}
+			if (dropRoute) continue;
 		}
-
-		// Fallback Section: If no active code line was found yet, check for comment headers as anchors
-		if (!systemRouteFound && currentLineTrimmed.indexOf(CFG.CONF.sitetosite_add_routes_comment) === 0) {
-			systemRouteFound = true;
-			cleanedLines.push(lines[l]);
-			cleanedLines.push(system_route_marker);
-			continue;
+		if (newRouteLine && trimL === newRouteLine) {
+			newRouteAlreadyExists = true;
 		}
-
-		if (!clientEnvFound && currentLineTrimmed.indexOf(CFG.CONF.sitetosite_setenv_cname_comment) === 0) {
-			clientEnvFound = true;
-			cleanedLines.push(lines[l]);
-			cleanedLines.push(client_env_marker);
-			continue;
-		}
-
-		// Keep all other code lines, comments and empty spaces completely untouched
 		cleanedLines.push(lines[l]);
 	}
 
-	let dynamicRouteBlock = '';
-	let dynamicEnvBlock = '';
+	if (newRouteLine && !newRouteAlreadyExists) {
+		cleanedLines.push(newRouteLine);
+	}
+	if (!hasCcdDirective) {
+		cleanedLines.push('client-config-dir ' + ccdDir);
+	}
 
-	// Loop through our clean array and build the new text lines sequentially from 1 to N
-	collectedOffices.forEach(function (office, index) {
-		const num = index + 1;
-		const isIpv6 = (office.fullRealNet.indexOf(':') !== -1);
+	const finalText = formatOpenVpnConfig(cleanedLines.join('\n'));
+	await secureWriteFile(CFG.FILE.dir_cfg + instance_id + '.conf', finalText);
 
-		if (isIpv6 === true) {
-			// IPv6 Dual-Stack Configuration Commands
-			dynamicRouteBlock += 'route-ipv6 ' + office.fullRealNet + '\n';
-			dynamicEnvBlock += CFG.CONF.setenv_client_cname_ + num + ' "' + office.commonName + '"\n' +
-				CFG.CONF.setenv_client_route_ + num + ' "iroute-ipv6 ' + office.fullRealNet + '"\n';
-		} else {
-			// Standard IPv4 Configuration Commands
-			dynamicRouteBlock += 'route ' + office.fullRealNet + '\n';
-			dynamicEnvBlock += CFG.CONF.setenv_client_cname_ + num + ' "' + office.commonName + '"\n' +
-				CFG.CONF.setenv_client_route_ + num + ' "iroute ' + office.fullRealNet + '"\n';
+	if (appData && Array.isArray(appData.instances)) {
+		for (let k = 0; k < appData.instances.length; k++) {
+			if (appData.instances[k] && appData.instances[k].id === instance_id) {
+				appData.instances[k].confContent = finalText;
+				appData.instances[k].remoteSubnets = appData.statusClass.parseRemoteSubnets(finalText, OPENVPN.ROLE.SERVER, false);
+				if (L.uci.get(CFG.CMD.openvpn, instance_id, 'manual_fw') !== '1') {
+					await syncInstanceFirewallRule(instance_id, appData.instances[k], OPENVPN.ROLE.SERVER, appData.instances[k].port, appData.instances[k].proto, true, appData.instances[k].floodGuard, appData, finalText);
+				}
+				break;
+			}
 		}
-	});
-
-	let configOutput = cleanedLines.join('\n');
-
-	// Inject the dynamic blocks into the markers
-	if (systemRouteFound === true) {
-		configOutput = configOutput.replace(system_route_marker, dynamicRouteBlock.trim());
-	} else if (dynamicRouteBlock) {
-		configOutput = dynamicRouteBlock + '\n' + configOutput;
 	}
-
-	if (clientEnvFound === true) {
-		configOutput = configOutput.replace(client_env_marker, dynamicEnvBlock.trim());
-	} else if (dynamicEnvBlock) {
-		configOutput = dynamicEnvBlock + '\n' + dynamicEnvBlock;
-	}
-
-	// Clean up any remaining hanging system markers safely
-	configOutput = configOutput.replace(system_route_marker, '').replace(client_env_marker, '');
-
-	// Write the new configuration file back to disk storage memory
-	await secureWriteFile(CFG.FILE.dir_cfg + instance_id + '.conf', formatOpenVpnConfig(configOutput));
+	document.dispatchEvent(new CustomEvent('ovpn-clients-updated', { detail: { instanceId: instance_id } }));
 };
 
 /**
- * Opens the selection modal for site-to-site clients and handles configuration updates
+ * Opens the selection modal for site-to-site clients and handles configuration updates with persistent keys + CCD
  */
-const openSiteToSiteExportModal = function (instance_id, nextId, serverAssets, activeBranchNames, initialHost, triggerStandardExportFlow, appData, displayId) {
+const openSiteToSiteExportModal = function (instance_id, nextId, serverAssets, activeBranchNames, initialHost, triggerStandardExportFlow, appData, displayId, keyDir, ccdDir, clientsList, preselectOfficeCn, forceCreateMode) {
+	const activeKeyDir = keyDir || getInstanceKeyDir(instance_id, serverAssets.conf);
+	const activeCcdDir = ccdDir || getInstanceCcdDir(instance_id, serverAssets.conf) || ('/etc/openvpn/' + instance_id + '/ccd');
+	const existingClients = Array.isArray(clientsList) ? clientsList : [];
+	const clientByCn = {};
+	existingClients.forEach(function (c) {
+		if (c && c.cn) clientByCn[c.cn.toLowerCase()] = c;
+	});
 
 	const selectDropdown = E('select', { 'class': 'cbi-input-select', 'style': 'width:100%; font-weight:bold;' });
 	activeBranchNames.forEach(function (name) {
-		selectDropdown.appendChild(E('option', { 'value': name }, [ICON.OFFICE + TXT.MSG.remote_profile + ': ' + name]));
+		const meta = clientByCn[name.toLowerCase()];
+		const tag = (meta && meta.expiresAt) ? (' (exp: ' + meta.expiresAt + ')') : (' (' + _('Keys not issued yet') + ')');
+		selectDropdown.appendChild(E('option', { 'value': name }, [ICON.OFFICE + TXT.MSG.remote_profile + ': ' + name + tag]));
 	});
 	selectDropdown.appendChild(E('option', { 'value': 'create_new_client' }, [ICON.PLUS + TXT.KEY.create_key_new_office]));
-	selectDropdown.appendChild(E('option', { 'value': 'delete_existing_clients' }, [ICON.MINUS + TXT.MSG.delete_remote_profile]));
-
+	if (activeBranchNames.length > 0) {
+		selectDropdown.appendChild(E('option', { 'value': 'delete_existing_clients' }, [ICON.MINUS + TXT.MSG.delete_remote_profile]));
+	}
 	selectDropdown.appendChild(E('option', { 'disabled': true }, ['- - -']));
 	selectDropdown.appendChild(E('option', { 'value': 'backup_server_profile' }, [ICON.BACKUP + TXT.MSG.backup_server_profile + ': ' + displayId]));
 
-	const subnetInputs = appData.wizardClass.renderSubnetInputs(networkCallbacks.checkIp);
-
-	// Creates a hidden yellowish warning message box for network conflicts or duplicate names
-	const errorDisplayNode = E('div', {
-		'style': 'display:none; margin-top:10px; margin-bottom:10px; padding:5px; background:color-mix(in srgb, var(--warn-color-high, #efbd0b) 18%, transparent); border-left:4px solid var(--warn-color-high, #efbd0b); font-family:var(--font-monospace, monospace); line-height:1.6; font-weight:bold; font-size:13px; text-align:center; border-radius:4px;'
+	const yearsSelect = E('select', { 'class': 'cbi-input-select', 'style': 'width:100%; max-width:220px;' }, [
+		E('option', { 'value': '1' }, _('1 Year')),
+		E('option', { 'value': '2' }, _('2 Years')),
+		E('option', { 'value': '3' }, _('3 Years')),
+		E('option', { 'value': '5', 'selected': 'selected' }, _('5 Years (Default)')),
+		E('option', { 'value': '10' }, _('10 Years'))
+	]);
+	const yearsRow = E('div', { 'style': 'margin-top:10px; display:none;' }, [
+		E('label', { 'style': 'display:block; font-size:12px; font-weight:bold; margin-bottom:4px;' }, _('Certificate Validity:')),
+		yearsSelect
+	]);
+	const existingInfoBox = E('div', {
+		'style': 'display:none; margin-top:10px; padding:10px 12px; border-radius:4px; border-left:4px solid var(--primary-color-high, #1976d2); background:color-mix(in srgb, var(--primary-color-high, #1976d2) 8%, transparent); font-size:12px; line-height:1.6;'
 	});
 
-	// Create Add and Delete buttons
+	const subnetInputs = appData.wizardClass.renderSubnetInputs(networkCallbacks.checkIp);
+	const errorDisplayNode = E('div', {
+		'style': 'display:none; margin-top:10px; margin-bottom:10px; padding:8px; background:color-mix(in srgb, var(--error-color-high, #f62b12) 12%, transparent); border-left:4px solid var(--error-color-high, #f62b12); font-family:var(--font-monospace, monospace); line-height:1.5; font-weight:bold; font-size:12px; border-radius:4px;'
+	});
+
 	const addOfficeBtn = E('button', { 'class': 'cbi-button cbi-button-add', 'style': 'margin-top:8px; font-weight:bold;' }, [ICON.PLUS + TXT.INFO.add]);
 	const delOfficeBtn = E('button', { 'class': 'cbi-button cbi-button-remove disabled', 'style': 'margin-top:8px; font-weight:bold; text-align: right; display: none;', 'disabled': true }, [ICON.REMOVE + TXT.INFO.delete]);
 
-	// Creates a small preview table to show the validated network data
 	const networkPreviewTable = E('table', {
 		'style': 'display:none; width:auto; border-spacing:10px 2px; font-size:11px; margin-top:4px; text-align:left; border:0; background:transparent;'
 	}, [
@@ -3748,86 +3851,42 @@ const openSiteToSiteExportModal = function (instance_id, nextId, serverAssets, a
 		])
 	]);
 
-	// Combines the preview table and buttons into a flexible space-between row
 	const flexBtnContainer = E('div', { 'style': 'display:flex; justify-content: space-between; align-items: flex-end; width:100%;' }, [
 		addOfficeBtn,
 		networkPreviewTable,
 		delOfficeBtn
 	]);
 
-	// Combine input fields, buttons and error box into one container
 	const inputRowContainer = E('div', { 'style': 'margin-top:4px; display:none;' }, [
 		subnetInputs.node,
-		flexBtnContainer,
-		errorDisplayNode
+		flexBtnContainer
 	]);
 
-	// Create an independent checklist container for picking branches to delete
 	const deleteChecklistContainer = E('div', {
 		'style': 'margin-top:12px; padding:15px; background:var(--background-color-medium, #f4f4f5); border:1px dashed var(--border-color-medium, #f4f4f5); border-radius:4px; width:100%; display: none;'
 	}, [
 		E('strong', { 'style': 'display:block; margin-bottom:10px; font-size:12px; color:var(--error-color-high, #f62b12); text-transform:uppercase; font-family:var(--font-sans);' }, [TXT.MSG.select_clients_to_remove])
 	]);
 
-	// Generate dynamic matrix layout checklist row objects inside the memory tree
 	const checkboxElementsArray = [];
 	activeBranchNames.forEach(function (branchName) {
 		const uniqueCheckboxId = 'del_target_' + branchName.replace(/[^a-zA-Z0-9]/g, '_');
-		const checkboxInput = E('input', {
-			'type': 'checkbox',
-			'id': uniqueCheckboxId,
-			'value': branchName,
-			'style': 'width:18px; height:18px; margin:0; cursor:pointer;'
-		});
-
-		// Monitor checkboxes live to block or unlock the master confirm execution tracking button
+		const checkboxInput = E('input', { 'type': 'checkbox', 'id': uniqueCheckboxId, 'value': branchName, 'style': 'width:18px; height:18px; margin:0; cursor:pointer;' });
 		checkboxInput.addEventListener('change', function () {
-			const hasSelection = checkboxElementsArray.some(function (cb) {
-				return cb.checked;
-			});
-			modalConfirmBtn.disabled = !hasSelection;
+			modalConfirmBtn.disabled = !checkboxElementsArray.some(function (cb) { return cb.checked; });
 		});
-
 		checkboxElementsArray.push(checkboxInput);
-
 		deleteChecklistContainer.appendChild(E('label', {
 			'for': uniqueCheckboxId,
 			'style': 'display:flex; align-items:center; gap:10px; margin-bottom:8px; padding:6px; background:var(--background-color-medium, #f4f4f5); border-radius:3px; cursor:pointer; font-weight:bold;'
-		}, [
-			checkboxInput,
-			E('span', { 'style': 'font-family:monospace;' }, [ICON.OFFICE + branchName])
-		]));
+		}, [checkboxInput, E('span', { 'style': 'font-family:monospace;' }, [ICON.OFFICE + branchName])]));
 	});
 
-	if (activeBranchNames.length === 0) {
+	if (preselectOfficeCn && activeBranchNames.indexOf(preselectOfficeCn) !== -1) {
+		selectDropdown.value = preselectOfficeCn;
+	} else if (forceCreateMode === true || activeBranchNames.length === 0) {
 		selectDropdown.value = 'create_new_client';
-		inputRowContainer.style.display = 'block';
 	}
-
-	// Handle dropdown visibility and button state changes
-	selectDropdown.addEventListener('change', function (e) {
-		if (e.target.value === 'create_new_client') {
-			inputRowContainer.style.display = 'block';
-			deleteChecklistContainer.style.display = 'none';
-			// Use delete click logic to trigger an initial data reset
-			delOfficeBtnClick();
-			modalConfirmBtn.disabled = true;
-		} else if (e.target.value === 'delete_existing_clients') {
-			inputRowContainer.style.display = 'none';
-			errorDisplayNode.style.display = 'none';
-			deleteChecklistContainer.style.display = 'block';
-			// Check if any deletion check item is already selected
-			const hasAnySelection = checkboxElementsArray.some(function (cb) {
-				return cb.checked;
-			});
-			modalConfirmBtn.disabled = !hasAnySelection;
-		} else {
-			inputRowContainer.style.display = 'none';
-			deleteChecklistContainer.style.display = 'none';
-			errorDisplayNode.style.display = 'none';
-			modalConfirmBtn.disabled = false;
-		}
-	});
 
 	const modalConfirmBtn = E('button', { 'class': 'cbi-button cbi-button-action important' }, [TXT.BTN.next + ' ' + ICON.ARROW]);
 	const modalCancelBtn = E('button', { 'class': 'cbi-button cbi-button-neutral', 'style': 'margin-right:10px;' }, [TXT.BTN.cancel]);
@@ -3837,113 +3896,21 @@ const openSiteToSiteExportModal = function (instance_id, nextId, serverAssets, a
 		'rows': '8', 'readonly': 'readonly'
 	});
 
-	if (selectDropdown.value === 'create_new_client' || selectDropdown.value === 'delete_existing_clients') {
-		modalConfirmBtn.disabled = true;
-	}
-
 	let localCachedValidatedNetwork = null;
 	let forgedAssetsBundle = null;
 	let finalizedCnName = '';
 	let saveApplyOpenVPN = false;
 
-	// Action for the Add button - validates inputs, checks for duplicates, and checks router subnets
-	addOfficeBtn.addEventListener('click', function (ev) {
-		ev.preventDefault();
-		errorDisplayNode.style.display = 'none';
-
-		const validatedNetworkData = subnetInputs.validateAndFetchData();
-		if (!validatedNetworkData) {
-			return;
-		}
-
-		// Check if the office name already exists in activeBranchNames
-		const isDuplicateCN = activeBranchNames.some(function (name) {
-			return name.toLowerCase() === validatedNetworkData.commonName.toLowerCase();
-		});
-
-		let isDuplicateSubnet = false;
-		appData.instances.forEach(function (inst) {
-			if (inst.id == instance_id) {
-				inst.remoteSubnets.forEach(function (subnet) {
-					if (subnet.indexOf(validatedNetworkData.subnet) !== -1) {
-						isDuplicateSubnet = true;
-						return;
-					}
-				});
-				return;
-			}
-		});
-
-		if (isDuplicateCN || isDuplicateSubnet) {
-			errorDisplayNode.innerHTML = ICON.WARNING + ' ' + (isDuplicateCN ? TXT.ERROR.office_name_already_exist : TXT.ERROR.ip_used_on_other_office)
-			errorDisplayNode.style.display = 'block';
-			subnetInputs.fields.cn.classList.add('cbi-input-invalid');
-			subnetInputs.fields.cn.focus();
-			return;
-		}
-
-		// Call the system network check to prevent local subnet collisions
-		checkNetworkStructure(appData).then(function (networkState) {
-			const blockedSubnets = networkState.localSubnets || [];
-
-			// Check if input matches any local LAN or WAN network range
-			let invalidSubNet = false;
-			blockedSubnets.forEach(function (subnet) {
-				if (subnet.indexOf(validatedNetworkData.subnet) !== -1) {
-					errorDisplayNode.innerHTML = ICON.WARNING + ' ' + TXT.ERROR.use_local_ipnetwork;
-					errorDisplayNode.style.display = 'block';
-					subnetInputs.fields.sub.classList.add('cbi-input-invalid');
-					subnetInputs.fields.sub.focus();
-					invalidSubNet = true;
-					return;
-				}
-			});
-			if (invalidSubNet == true) {
-				return;
-			}
-
-			// Save validated data to variable and freeze inputs
-			localCachedValidatedNetwork = validatedNetworkData;
-
-			// Write the validated values into our table preview cells
-			flexBtnContainer.querySelector('#preview_name').textContent = validatedNetworkData.commonName;
-			flexBtnContainer.querySelector('#preview_subnet').textContent = validatedNetworkData.subnet;
-			flexBtnContainer.querySelector('#preview_mask').textContent = validatedNetworkData.mask;
-
-			subnetInputs.fields.cn.disabled = true;
-			subnetInputs.fields.sub.disabled = true;
-			subnetInputs.fields.mask.disabled = true;
-
-			// Show the preview table, hide Add button, and display Delete button on the right
-			addOfficeBtn.style.display = 'none';
-			networkPreviewTable.style.display = 'table';
-			delOfficeBtn.disabled = false;
-			delOfficeBtn.classList.remove('disabled');
-			delOfficeBtn.style.display = 'block';
-
-			// Unlock the main Next button
-			modalConfirmBtn.disabled = false;
-		}).catch(function () {
-			errorDisplayNode.innerHTML = ICON.WARNING + ' ' + TXT.ERROR.network_status_check_failed;
-			errorDisplayNode.style.display = 'block';
-		});
-	});
-
-	// Master helper function to clean errors, clear text fields, and reset button styles
 	const delOfficeBtnClick = function () {
 		localCachedValidatedNetwork = null;
 		errorDisplayNode.style.display = 'none';
 		subnetInputs.clearErrors();
-
-		// Unlock and clear input text boxes
 		subnetInputs.fields.cn.disabled = false;
 		subnetInputs.fields.sub.disabled = false;
 		subnetInputs.fields.mask.disabled = false;
 		subnetInputs.fields.cn.value = '';
 		subnetInputs.fields.sub.value = '';
 		subnetInputs.fields.mask.value = '';
-
-		// Reset button container layout and visibilities
 		networkPreviewTable.style.display = 'none';
 		addOfficeBtn.style.display = 'block';
 		addOfficeBtn.disabled = false;
@@ -3951,16 +3918,113 @@ const openSiteToSiteExportModal = function (instance_id, nextId, serverAssets, a
 		delOfficeBtn.disabled = true;
 		delOfficeBtn.classList.add('disabled');
 		delOfficeBtn.style.display = 'none';
-
-		// Lock the main Next button again
 		modalConfirmBtn.disabled = true;
-		subnetInputs.fields.cn.focus();
 	};
 
-	// Action for the Delete button - clears data, unlocks inputs and resets button states
-	delOfficeBtn.addEventListener('click', function (ev) {
+	const syncS2sUi = function () {
+		const val = selectDropdown.value;
+		errorDisplayNode.style.display = 'none';
+		if (val === 'create_new_client') {
+			inputRowContainer.style.display = 'block';
+			yearsRow.style.display = 'block';
+			existingInfoBox.style.display = 'none';
+			deleteChecklistContainer.style.display = 'none';
+			delOfficeBtnClick();
+			modalConfirmBtn.textContent = TXT.BTN.next + ' ' + ICON.ARROW;
+			modalConfirmBtn.disabled = true;
+		} else if (val === 'delete_existing_clients') {
+			inputRowContainer.style.display = 'none';
+			yearsRow.style.display = 'none';
+			existingInfoBox.style.display = 'none';
+			deleteChecklistContainer.style.display = 'block';
+			modalConfirmBtn.textContent = ICON.REMOVE + TXT.INFO.delete;
+			modalConfirmBtn.disabled = !checkboxElementsArray.some(function (cb) { return cb.checked; });
+		} else if (val === 'backup_server_profile') {
+			inputRowContainer.style.display = 'none';
+			yearsRow.style.display = 'none';
+			existingInfoBox.style.display = 'none';
+			deleteChecklistContainer.style.display = 'none';
+			modalConfirmBtn.textContent = TXT.BTN.next + ' ' + ICON.ARROW;
+			modalConfirmBtn.disabled = false;
+		} else {
+			inputRowContainer.style.display = 'none';
+			deleteChecklistContainer.style.display = 'none';
+			const meta = clientByCn[val.toLowerCase()];
+			if (meta && meta.expiresAt) {
+				yearsRow.style.display = 'none';
+				existingInfoBox.innerHTML = '<strong>' + ICON.OFFICE + ' ' + val + '</strong><br/>' +
+					_('Issued: ') + (meta.createdAt || '-') + '   |   ' + _('Expires: ') + meta.expiresAt + '<br/>' +
+					'<small>' + _('Will re-export .ovpn and QR code using the existing saved certificate and keys.') + '</small>';
+				existingInfoBox.style.display = 'block';
+				modalConfirmBtn.textContent = TXT.INFO.export_profile + '\u00A0\u00A0' + ICON.DOWNLOAD;
+			} else {
+				yearsRow.style.display = 'block';
+				existingInfoBox.innerHTML = '<strong>' + ICON.OFFICE + ' ' + val + '</strong><br/>' +
+					'<small>' + _('Keys have not been issued yet. Clicking Next will generate and save the client certificate and keys.') + '</small>';
+				existingInfoBox.style.display = 'block';
+				modalConfirmBtn.textContent = TXT.BTN.next + ' ' + ICON.ARROW;
+			}
+			modalConfirmBtn.disabled = false;
+		}
+	};
+
+	selectDropdown.addEventListener('change', syncS2sUi);
+	delOfficeBtn.addEventListener('click', function (ev) { ev.preventDefault(); delOfficeBtnClick(); });
+
+	addOfficeBtn.addEventListener('click', function (ev) {
 		ev.preventDefault();
-		delOfficeBtnClick();
+		errorDisplayNode.style.display = 'none';
+		const validatedNetworkData = subnetInputs.validateAndFetchData();
+		if (!validatedNetworkData) return;
+
+		const isDuplicateCN = activeBranchNames.some(function (name) {
+			return name.toLowerCase() === validatedNetworkData.commonName.toLowerCase();
+		});
+		let isDuplicateSubnet = false;
+		appData.instances.forEach(function (inst) {
+			if (inst.id == instance_id && Array.isArray(inst.remoteSubnets)) {
+				inst.remoteSubnets.forEach(function (subnet) {
+					if (subnet.indexOf(validatedNetworkData.subnet) !== -1) isDuplicateSubnet = true;
+				});
+			}
+		});
+		if (isDuplicateCN || isDuplicateSubnet) {
+			errorDisplayNode.innerHTML = ICON.WARNING + ' ' + (isDuplicateCN ? TXT.ERROR.office_name_already_exist : TXT.ERROR.ip_used_on_other_office);
+			errorDisplayNode.style.display = 'block';
+			return;
+		}
+
+		checkNetworkStructure(appData).then(function (networkState) {
+			const blockedSubnets = networkState.localSubnets || [];
+			let invalidSubNet = false;
+			blockedSubnets.forEach(function (subnet) {
+				if (subnet.indexOf(validatedNetworkData.subnet) !== -1) {
+					errorDisplayNode.innerHTML = ICON.WARNING + ' ' + TXT.ERROR.use_local_ipnetwork;
+					errorDisplayNode.style.display = 'block';
+					subnetInputs.fields.sub.classList.add('cbi-input-invalid');
+					invalidSubNet = true;
+				}
+			});
+			if (invalidSubNet) return;
+
+			localCachedValidatedNetwork = validatedNetworkData;
+			flexBtnContainer.querySelector('#preview_name').textContent = validatedNetworkData.commonName;
+			flexBtnContainer.querySelector('#preview_subnet').textContent = validatedNetworkData.subnet;
+			flexBtnContainer.querySelector('#preview_mask').textContent = validatedNetworkData.mask;
+
+			subnetInputs.fields.cn.disabled = true;
+			subnetInputs.fields.sub.disabled = true;
+			subnetInputs.fields.mask.disabled = true;
+			addOfficeBtn.style.display = 'none';
+			networkPreviewTable.style.display = 'table';
+			delOfficeBtn.disabled = false;
+			delOfficeBtn.classList.remove('disabled');
+			delOfficeBtn.style.display = 'block';
+			modalConfirmBtn.disabled = false;
+		}).catch(function () {
+			errorDisplayNode.innerHTML = ICON.WARNING + ' ' + TXT.ERROR.network_status_check_failed;
+			errorDisplayNode.style.display = 'block';
+		});
 	});
 
 	L.ui.showModal(ICON.ROUTING + TXT.MSG.lan_to_lan_profile_selection, [
@@ -3972,8 +4036,11 @@ const openSiteToSiteExportModal = function (instance_id, nextId, serverAssets, a
 				E('div', { 'class': 'cbi-value' }, [
 					E('div', { 'class': 'cbi-value-field', 'style': 'width:100%; margin:0; padding:0;' }, [
 						selectDropdown,
+						existingInfoBox,
 						inputRowContainer,
+						yearsRow,
 						deleteChecklistContainer,
+						errorDisplayNode,
 						statusFeedbackNode
 					])
 				]),
@@ -3983,10 +4050,10 @@ const openSiteToSiteExportModal = function (instance_id, nextId, serverAssets, a
 			])
 		])
 	]);
-
+	syncS2sUi();
 	modalCancelBtn.addEventListener('click', L.ui.hideModal);
 
-	modalConfirmBtn.addEventListener('click', function (ev) {
+	modalConfirmBtn.addEventListener('click', async function (ev) {
 		ev.preventDefault();
 		if (forgedAssetsBundle && finalizedCnName) {
 			L.ui.hideModal();
@@ -3995,12 +4062,53 @@ const openSiteToSiteExportModal = function (instance_id, nextId, serverAssets, a
 		}
 
 		const targetMode = selectDropdown.value;
-
-		// Check if the user selected the backup option
 		if (targetMode === 'backup_server_profile') {
 			L.ui.hideModal();
-			// Trigger the standard export function to build and download the .ovpn file
 			triggerStandardExportFlow(serverAssets, displayId, saveApplyOpenVPN, true);
+			return;
+		}
+
+		if (targetMode === 'delete_existing_clients') {
+			const selectedDeleteTargetsArray = checkboxElementsArray.filter(function (cb) { return cb.checked && cb.value; }).map(function (cb) { return cb.value; });
+			if (selectedDeleteTargetsArray.length === 0) return;
+			modalConfirmBtn.disabled = true;
+			await siteToSiteExportUpdateClients(instance_id, nextId, selectedDeleteTargetsArray, '', '', appData);
+			L.ui.hideModal();
+			uciSaveApplyRestart(instance_id);
+			return;
+		}
+
+		// Check if existing office already has saved keys -> instant re-export
+		if (targetMode !== 'create_new_client') {
+			const meta = clientByCn[targetMode.toLowerCase()];
+			if (meta && meta.expiresAt) {
+				const paths = getClientAssetPaths(instance_id, activeKeyDir, targetMode);
+				const serverUsesTls2 = (/^\s*tls-crypt-v2\b/m.test(String(serverAssets.conf || '')) && Boolean(serverAssets.tlsCrypt && serverAssets.tlsCrypt.trim()));
+				const [cCrt, cKey, cTls] = await Promise.all([
+					secureReadFile(paths.crt),
+					secureReadFile(paths.key),
+					serverUsesTls2 ? secureReadFile(paths.tls) : Promise.resolve('')
+				]);
+				if (cCrt && cKey && (!serverUsesTls2 || cTls)) {
+					const existingBundle = Object.assign({}, SERVER_FILES_TEMPLATE, {
+						conf: serverAssets.conf,
+						ca: serverAssets.ca,
+						cert: cCrt,
+						key: cKey,
+						tlsCrypt: cTls
+					});
+					L.ui.hideModal();
+					triggerStandardExportFlow(existingBundle, targetMode, false, false);
+					return;
+				}
+			}
+		}
+
+		// Generate keys (for new office OR existing office without keys yet)
+		const hasCaPrivateKey = Boolean(serverAssets.ca && /-----BEGIN[^\n]*PRIVATE KEY-----/.test(serverAssets.ca));
+		if (!hasCaPrivateKey) {
+			errorDisplayNode.textContent = ICON.ERROR + _('CA Private Key is missing in ca_') + nextId + _('.crt.');
+			errorDisplayNode.style.display = 'block';
 			return;
 		}
 
@@ -4008,34 +4116,8 @@ const openSiteToSiteExportModal = function (instance_id, nextId, serverAssets, a
 		let targetSub = '';
 		let targetMask = '';
 		let isNewClient = false;
-		const isDeleteRoute = (targetMode === 'delete_existing_clients');
-
-		// PATH A: DIRECT RE-ROUTING IF DELETE CLIENT IS SELECTED
-		if (isDeleteRoute === true) {
-			const selectedDeleteTargetsArray = [];
-			checkboxElementsArray.forEach(function (cb) {
-				if (cb.checked && cb.value) {
-					selectedDeleteTargetsArray.push(cb.value);
-				}
-			});
-
-			// Extra safety guard: abort if no checkbox items are marked
-			if (selectedDeleteTargetsArray.length === 0) {
-				return;
-			}
-
-			// Call update clients script directly using the collected deletion array list
-			L.ui.hideModal();
-			siteToSiteExportUpdateClients(instance_id, nextId, selectedDeleteTargetsArray, '', '');
-			uciSaveApplyRestart(instance_id);
-			return;
-		}
-
-		// PATH B: STANDARD CODE TRACK FOR CREATION AND EXPORT
 		if (targetMode === 'create_new_client') {
-			if (!localCachedValidatedNetwork) {
-				return;
-			}
+			if (!localCachedValidatedNetwork) return;
 			targetCnName = localCachedValidatedNetwork.commonName;
 			targetSub = localCachedValidatedNetwork.subnet;
 			targetMask = localCachedValidatedNetwork.mask;
@@ -4044,20 +4126,41 @@ const openSiteToSiteExportModal = function (instance_id, nextId, serverAssets, a
 			targetCnName = targetMode;
 		}
 
+		const chosenYears = yearsSelect.value || '5';
+		const serverUsesTls2 = (/^\s*tls-crypt-v2\b/m.test(String(serverAssets.conf || '')) && Boolean(serverAssets.tlsCrypt && serverAssets.tlsCrypt.trim()));
+
 		finalizedCnName = targetCnName;
 		const descNode = document.getElementById('s2s-description-node');
-		if (descNode) {
-			descNode.style.display = 'none';
-		}
+		if (descNode) descNode.style.display = 'none';
 		selectDropdown.style.display = 'none';
+		existingInfoBox.style.display = 'none';
 		inputRowContainer.style.display = 'none';
+		yearsRow.style.display = 'none';
+		errorDisplayNode.style.display = 'none';
 		modalConfirmBtn.disabled = true;
 		modalConfirmBtn.textContent = ICON.LOADING + ' ' + TXT.BTN.processing;
 		modalCancelBtn.style.display = 'none';
 		statusFeedbackNode.style.display = 'block';
 
-		// Step 1: Execute standard client certificate generation pipeline
-		appData.keygenClass.executeAsynchronousKeyGen(nextId, appData.keygenClass.KEYTYPE.client_pki, appData.keygenClass.KEYTYPE.rsa2048_ec, appData.keygenClass.KEYTYPE.y100, targetCnName, '', statusFeedbackNode, secureFileCallbacks, async function (keygenSuccess, pkiPayload, nullData) {
+		const finishS2sGen = async function (pkiPayload, tlsPayload) {
+			if (isNewClient === true) {
+				await siteToSiteExportUpdateClients(instance_id, nextId, targetCnName, targetSub, targetMask, appData);
+				saveApplyOpenVPN = true;
+			}
+			await registerMobileClientForApp(instance_id, activeKeyDir, targetCnName, pkiPayload, tlsPayload, appData, '');
+			forgedAssetsBundle = Object.assign({}, SERVER_FILES_TEMPLATE, {
+				conf: serverAssets.conf,
+				ca: pkiPayload.ca || serverAssets.ca,
+				cert: pkiPayload.cert,
+				key: pkiPayload.key,
+				tlsCrypt: tlsPayload || ''
+			});
+			modalConfirmBtn.disabled = false;
+			modalConfirmBtn.className = 'cbi-button cbi-button-action important';
+			modalConfirmBtn.textContent = TXT.INFO.export_profile + '\u00A0\u00A0\u00A0' + ICON.DOWNLOAD;
+		};
+
+		appData.keygenClass.executeAsynchronousKeyGen(nextId, appData.keygenClass.KEYTYPE.client_pki, appData.keygenClass.KEYTYPE.rsa2048_ec, chosenYears, targetCnName, '', statusFeedbackNode, secureFileCallbacks, async function (keygenSuccess, pkiPayload) {
 			if (!keygenSuccess || !pkiPayload) {
 				modalCancelBtn.style.display = 'inline-block';
 				modalConfirmBtn.disabled = false;
@@ -4065,9 +4168,11 @@ const openSiteToSiteExportModal = function (instance_id, nextId, serverAssets, a
 				statusFeedbackNode.value += '\n' + ICON.ERROR + ' ' + TXT.ERROR.keygen_failed;
 				return;
 			}
+			if (!serverUsesTls2) {
+				await finishS2sGen(pkiPayload, '');
+				return;
+			}
 			statusFeedbackNode.value += '\n' + TXT.KEY.log_crt_completed_tls_client_keygen;
-
-			// Step 2: Directly chain the asymmetric client tls generation
 			appData.keygenClass.executeAsynchronousKeyGen(nextId, appData.keygenClass.KEYTYPE.client_tls2, 'none', '0', targetCnName, '', statusFeedbackNode, secureFileCallbacks, async function (tlsSuccess, nullData, tlsPayload) {
 				if (!tlsSuccess || !tlsPayload) {
 					modalCancelBtn.style.display = 'inline-block';
@@ -4076,26 +4181,11 @@ const openSiteToSiteExportModal = function (instance_id, nextId, serverAssets, a
 					statusFeedbackNode.value += '\n' + ICON.ERROR + TXT.ERROR.tls_client_keygen_failed;
 					return;
 				}
-				const activeConfigContentText = serverAssets;
-				if (isNewClient === true) {
-					await siteToSiteExportUpdateClients(instance_id, nextId, targetCnName, targetSub, targetMask);
-					saveApplyOpenVPN = true;
-				}
-				forgedAssetsBundle = Object.assign({}, SERVER_FILES_TEMPLATE, {
-					conf: activeConfigContentText.conf,
-					ca: pkiPayload.ca,
-					cert: pkiPayload.cert,
-					key: pkiPayload.key,
-					tlsCrypt: tlsPayload
-				});
-				modalConfirmBtn.disabled = false;
-				modalConfirmBtn.className = 'cbi-button cbi-button-action important';
-				modalConfirmBtn.textContent = TXT.INFO.export_profile + '\u00A0\u00A0\u00A0' + ICON.DOWNLOAD;
+				await finishS2sGen(pkiPayload, tlsPayload);
 			}, 'append');
 		}, 'fresh');
 	});
 };
-
 /**
  * Exporter for OpenVPN profiles with embedded client crypto data
  */
@@ -4247,23 +4337,51 @@ const downloadClientOvpnProfile = async function (instance_id, instObj, customUc
 			return;
 		}
 
-		// Parse existing office names safely from the configuration content string rows
+		const ccdDir = getInstanceCcdDir(instance_id, serverAssets.conf);
+		const [clientsList, ccdListOut] = await Promise.all([
+			loadClientRegistry(instance_id, keyDir),
+			ccdDir ? luci_app_openvpn_plus(['listccd', ccdDir]) : Promise.resolve('')
+		]);
 		const activeBranchNames = [];
+		const pushBranchName = function (nm) {
+			const clean = String(nm || '').trim();
+			if (clean && activeBranchNames.indexOf(clean) === -1) activeBranchNames.push(clean);
+		};
+		clientsList.forEach(function (c) { if (c && c.cn) pushBranchName(c.cn); });
+		if (ccdListOut && !ccdListOut.startsWith('ERROR:')) {
+			ccdListOut.split('\n').forEach(pushBranchName);
+		}
 		const nameRegex = /setenv\s+CLIENT_CNAME_\d+\s+"([^"]+)"/g;
 		let regexMatch = nameRegex.exec(serverAssets.conf);
-
 		while (regexMatch !== null) {
-			if (regexMatch && regexMatch[1]) {
-				const cleanName = regexMatch[1].trim();
-				if (cleanName && activeBranchNames.indexOf(cleanName) === -1) {
-					activeBranchNames.push(cleanName);
-				}
-			}
+			if (regexMatch && regexMatch[1]) pushBranchName(regexMatch[1]);
 			regexMatch = nameRegex.exec(serverAssets.conf);
 		}
 
-		// --- TYPE B: Open the clean isolated Site-to-Site Selection Modal UI Sub-Routine ---
-		openSiteToSiteExportModal(instance_id, nextId, serverAssets, activeBranchNames, finalHost, triggerStandardExportFlow, appData, displayId);
+		// Direct re-export if requested for an office with existing saved keys
+		if (opts.preselectOfficeCn) {
+			const paths = getClientAssetPaths(instance_id, keyDir, opts.preselectOfficeCn);
+			const serverUsesTls2 = (/^\s*tls-crypt-v2\b/m.test(String(serverAssets.conf || '')) && Boolean(serverAssets.tlsCrypt && serverAssets.tlsCrypt.trim()));
+			const [cCrt, cKey, cTls] = await Promise.all([
+				readSafe(paths.crt),
+				readSafe(paths.key),
+				serverUsesTls2 ? readSafe(paths.tls) : Promise.resolve('')
+			]);
+			if (cCrt && cKey && (!serverUsesTls2 || cTls)) {
+				const bundle = Object.assign({}, SERVER_FILES_TEMPLATE, {
+					conf: serverAssets.conf,
+					ca: serverAssets.ca,
+					cert: cCrt,
+					key: cKey,
+					tlsCrypt: cTls
+				});
+				triggerStandardExportFlow(bundle, opts.preselectOfficeCn, false, false);
+				return;
+			}
+		}
+
+		// --- TYPE B: Open Site-to-Site Selection Modal with persistent keys & CCD ---
+		openSiteToSiteExportModal(instance_id, nextId, serverAssets, activeBranchNames, finalHost, triggerStandardExportFlow, appData, displayId, keyDir, ccdDir, clientsList, opts.preselectOfficeCn || '', Boolean(opts.forceCreateMode));
 
 	} catch (err) {
 		// Central error interception handler cleanly logs all file system crashes
@@ -5724,7 +5842,7 @@ const renderInstanceBox = function (s, idx, appData) {
 				handleInstanceSave(instance_id, instObj, role, txtArea, saveBtn, cNotice, freshOriginalText, sectionRootNode, appData);
 			}) : '',
 
-			(!showIssuedClientsBox && isServerRole) ? renderCcdOverridesBox(instance_id, confContent, getInstanceCcdDir(instance_id, confContent), appData, async function () {
+			(!showIssuedClientsBox && isServerRole) ? renderCcdOverridesBox(instance_id, instObj, displayId, keyDir, confContent, getInstanceCcdDir(instance_id, confContent), appData, async function () {
 				await luci_app_openvpn_plus(['mkdirserver', instance_id]);
 				const newCcdDir = '/etc/openvpn/' + instance_id + '/ccd';
 				L.uci.set(CFG.CMD.openvpn, instance_id, 'ccddir', newCcdDir);

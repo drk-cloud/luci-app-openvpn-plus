@@ -2113,6 +2113,13 @@ keygenclean() {
 }
 
 # Create default fallback certificates and keys using the router name
+internal_genserial() {
+	local b1 rest
+	b1=$(openssl rand -hex 1 2>/dev/null || printf "01")
+	rest=$(openssl rand -hex 7 2>/dev/null || printf "%014x" "$(date +%s)")
+	printf "0x%02x%s\n" $(( (0x${b1} & 0x7f) | 0x01 )) "$rest"
+}
+
 initkeys() {
 	# no argument (no shift)
 
@@ -2201,7 +2208,7 @@ initkeys() {
 			-in "$key_dir/server_default.csr" \
 			-CA "$ca_default_crt" \
 			-CAkey "$ca_default_crt" \
-			-set_serial "$$" \
+			-set_serial "$(internal_genserial)" \
 			-extfile "$ext_server_tmp" \
 			-out "$server_default_crt" 2>/dev/null && \
 		\
@@ -2216,7 +2223,7 @@ initkeys() {
 			-in "$key_dir/client_default.csr" \
 			-CA "$ca_default_crt" \
 			-CAkey "$ca_default_crt" \
-			-set_serial "$(( $$ + 1 ))" \
+			-set_serial "$(internal_genserial)" \
 			-extfile "$ext_client_tmp" \
 			-out "$client_default_crt" 2>/dev/null && \
 		\
@@ -2384,7 +2391,7 @@ keygen() {
 					printf "%s\n" "[CMD] openssl req -new -nodes -key $out_server_key_file -subj \"/CN=$target_cn\" | openssl x509 -req -days $days -CA $out_ca_file -CAkey $out_ca_file -set_serial $$ -extfile $ext_tmp -out $active_out $custom" >> "$log_file"
 
 					openssl req -new -nodes -key "$out_server_key_file" -subj "/CN=$target_cn" 2>/dev/null |\
-					openssl x509 -req -days "$days" -CA "$out_ca_file" -CAkey "$out_ca_file" -set_serial "$$" \
+					openssl x509 -req -days "$days" -CA "$out_ca_file" -CAkey "$out_ca_file" -set_serial "$(internal_genserial)" \
 						-extfile "$ext_tmp" \
 						-out "$active_out" $custom 2>> "$log_file"
 
@@ -2450,7 +2457,7 @@ keygen() {
 					printf "%s\n" "[CMD] openssl req -new -nodes -key '$out_client_key_file' -subj '/CN=$target_cn' | openssl x509 -req -days '$days' -CA '$real_ca_file' -CAkey '$real_ca_key' -set_serial '$$' -extfile $ext_tmp -out '$active_out' $custom" >> "$log_file"
 
 					openssl req -new -nodes -key "$out_client_key_file" -subj "/CN=$target_cn" 2>/dev/null |\
-					openssl x509 -req -days "$days" -CA "$real_ca_file" -CAkey "$real_ca_key" -set_serial "$$" \
+					openssl x509 -req -days "$days" -CA "$real_ca_file" -CAkey "$real_ca_key" -set_serial "$(internal_genserial)" \
 						-extfile "$ext_tmp" \
 						-out "$active_out" $custom 2>> "$log_file"
 

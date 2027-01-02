@@ -1354,15 +1354,25 @@ const renderOptionConnectServer = function (portForwardingAlert) {
 	const clientInput = E('input', {
 		'type': 'text',
 		'class': 'cbi-input-text',
+		'autocomplete': 'off',
+		'name': 'ovpn_wiz_cn_' + Date.now(),
+		'readonly': 'readonly',
 		'placeholder': _('Client CN (e.g. phone1)'),
 		'style': 'flex:1; min-width:140px; font-family:var(--font-monospace, monospace);'
 	});
 	const clientPassInput = E('input', {
 		'type': 'password',
 		'class': 'cbi-input-text',
+		'autocomplete': 'new-password',
+		'name': 'ovpn_wiz_pw_' + Date.now(),
+		'readonly': 'readonly',
 		'placeholder': _('Password (required, min 4 chars)'),
 		'style': 'flex:1; min-width:150px; font-family:var(--font-monospace, monospace);'
 	});
+	setTimeout(function () {
+		clientInput.readOnly = false;
+		clientPassInput.readOnly = false;
+	}, 200);
 	const passToggleBtn = E('button', {
 		'class': 'cbi-button cbi-button-neutral',
 		'title': TXT.INFO.reveal_hide_password,

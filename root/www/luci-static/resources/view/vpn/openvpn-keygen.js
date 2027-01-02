@@ -973,7 +973,7 @@ const createKeyGenUiElements = function (role, defaultName, appData) {
 	const isServer = (role === OPENVPN.ROLE.SERVER);
 	const dhOptionHtml = isServer ? '<option value="' + KEYTYPE.dh + '">' + TXT.KEY.opt_dh + '</option>' : '';
 	const tlsOptionHtml = isServer ? '<option value="' + KEYTYPE.server_tls2 + '">' + TXT.KEY.opt_tls_server + '</option>' : '<option value="' + KEYTYPE.client_tls2 + '">' + TXT.KEY.opt_tls_client + '</option>';
-	const clientPkiOptionHtml = isServer ? '<option value="' + KEYTYPE.client_pki + '">' + TXT.KEY.client_ca_private_key_issued_by_ca + '</option>' : '';
+	const clientPkiOptionHtml = '';
 
 	const fallbackCn = appData.wizardClass.getValidCommonName(defaultName);
 
@@ -1374,10 +1374,15 @@ const openKeyGenModal = function (instance_id, displayId, role, appData, uciSave
 	// Setup all interactive listeners and event routing logic
 	setupKeyGenEvents(ui, instance_id, state, appData, uciSaveApplyRestartCallback, secureFileCallbacks, customKeyDir);
 
+	const reissueTopWarning = E('div', {
+		'style': 'margin-bottom:15px; padding:10px 12px; border-left:4px solid var(--error-color-high, #f62b12); background:color-mix(in srgb, var(--error-color-high, #f62b12) 10%, transparent); border-radius:4px; font-size:12px; font-weight:bold; line-height:1.5;'
+	}, [ICON.WARNING + _('Warning: Reissuing server keys (Full PKI, CA, Server Certificate, or TLS-Crypt v2) will make it impossible for all existing clients to connect until you re-create and redistribute their configs.')]);
+
 	// Render the complete key generator overlay view layout structure
-	L.ui.showModal(TXT.KEY.title_main + ' (' + displayId + ')', [
+	L.ui.showModal(_('Reissue server keys') + ' (' + displayId + ')', [
 		E('div', { 'class': 'cbi-map' }, [
 			E('div', { 'class': 'cbi-section' }, [
+				reissueTopWarning,
 				ui.nodes.options,
 
 				// Layout row for the custom cli input box
